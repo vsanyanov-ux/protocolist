@@ -1,9 +1,22 @@
 import { render, screen } from '@testing-library/react';
 import App from './App';
-import { expect, test } from 'vitest';
+import { beforeEach, expect, test } from 'vitest';
 
-test('renders Протоколист title', () => {
+beforeEach(() => {
+  localStorage.clear();
+});
+
+test('renders the login screen when there is no stored password', async () => {
   render(<App />);
-  const titleElement = screen.getByText(/Протоколист/i);
-  expect(titleElement).toBeInTheDocument();
+  // The app renders a loading state first, then falls back to the auth screen
+  // because no password is stored in localStorage.
+  expect(await screen.findByText(/Вход в систему/i)).toBeInTheDocument();
+});
+
+test('renders the Приложение title when a password is stored', async () => {
+  localStorage.setItem('protocolist_password', 'test-password');
+  render(<App />);
+  // With a stored password the app shows the main screen; network errors must
+  // not prevent the UI from rendering.
+  expect(await screen.findByText(/Протоколист/i)).toBeInTheDocument();
 });
