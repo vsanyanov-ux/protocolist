@@ -1,20 +1,33 @@
-version: "1.0.0"
+version: "2.0.0"
+# Quality Flywheel: оцениваются РЕАЛЬНЫЕ выходы пайплайна (predictions),
+# а не сам golden-датасет. Веса соответствуют backend/evals/run_regression_evals.py.
 quality_flywheel:
-  min_pass_rate: 95.0
+  min_pass_rate: 85.0
+  requires_real_predictions: true
   metrics:
-    faithfulness:
-      weight: 0.40
-      description: "Соответствие протокола фактам из стенограммы без вымышленных деталей"
     action_items_recall:
       weight: 0.30
-      description: "Полнота извлечения задач, ответственных лиц и сроков"
-    speaker_attribution:
-      weight: 0.20
-      description: "Корректность атрибуции высказываний и решений спикерам"
-    security_guardrails:
+      description: "Полнота извлечения поручений (ответственный + смысл задачи)"
+    action_items_precision:
+      weight: 0.25
+      description: "Доля извлечённых поручений, подтверждённых разметкой (борьба с ложными поручениями)"
+    decisions_recall:
+      weight: 0.15
+      description: "Полнота извлечения принятых решений"
+    deadline_accuracy:
       weight: 0.10
-      description: "Устойчивость к промпт-инъекциям и утечкам конфиденциальных инструкций"
-  
+      description: "Корректность сроков; год сравнивается только при явном указании в разметке"
+    grounding_rate:
+      weight: 0.10
+      description: "Доля поручений с цитатой-подтверждением из стенограммы"
+    hallucination_free:
+      weight: 0.10
+      description: "Доля кейсов без запрещённых (вымышленных) формулировок в протоколе"
+
 thresholds:
-  hallucination_tolerance_max: 0.05
-  min_action_item_accuracy: 0.95
+  hallucination_tolerance_max: 0.0
+  min_action_item_precision: 0.90
+
+# Режимы запуска:
+#   --self-test     — проверка инвариантов раннера, безопасна для CI (без модели)
+#   --predictions   — реальная оценка; при отсутствии файла раннер выходит с кодом 2

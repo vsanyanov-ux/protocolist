@@ -1,150 +1,463 @@
 """
-Quality Flywheel Regression Evaluator for Meeting Protocol Creator.
-Conforms to Google ADK & AEBOP™ (Agentic Engineering Body of Practices).
+Quality Flywheel — честный контур оценки качества «Протоколиста».
+
+Чем этот раннер отличается от предыдущей версии
+------------------------------------------------
+Предыдущая реализация считала «качество» по самому датасету: обе ветки
+``is_mock`` вызывали один и тот же оценщик, `speaker_attribution` был жёстко
+зашит как 98.0, а сгенерированный протокол вообще не участвовал в оценке.
+Такой скор ничего не говорит о продукте.
+
+Здесь оцениваются **реальные выходы модели**: predictions-файл, полученный из
+завершённого пайплайна (см. ``make_predictions.py``). Метрики считаются по
+разметке golden-датасета:
+
+* precision / recall поручений (сопоставление по ответственному + смыслу задачи);
+* recall решений;
+* точность сроков (deadline accuracy);
+* grounding rate — доля поручений, подтверждённых цитатой из стенограммы;
+* hallucination-free — доля кейсов без запрещённых формулировок в протоколе.
+
+Если predictions не переданы, раннер **не выдумывает скор**: он выходит с
+кодом 2 и явно сообщает, что оценки качества нет. ``--self-test`` проверяет
+инварианты самого раннера (на синтетических «идеальных» и «плохих» выходах) и
+безопасен для CI.
 """
 
-import os
-import sys
+from __future__ import annotations
+
+import argparse
 import io
 import json
-import argparse
-from typing import Dict, Any, List
+import os
+import sys
+from typing import Any, Dict, List, Optional, Tuple
 
-# Windows UTF-8 stdout wrapper
-if sys.platform == 'win32':
-    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
-    sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8')
+def _force_utf8_console() -> None:
+    """Only for direct CLI use: avoid re-wrapping pytest capture streams on import."""
+    if sys.platform == "win32":
+        try:
+            sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
+            sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8")
+        except (AttributeError, ValueError):
+            pass
 
-# Add parent directory to path to import core modules
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, BASE_DIR)
 
-from core.adk_callbacks import sanitize_user_context, before_tool_callback
-from core.tools import TOOLS_REGISTRY, get_agent_tool_declarations
+from core.decisions import normalize_assignee, parse_deadline, stems  # noqa: E402
+
+DEFAULT_DATASET = os.path.join(BASE_DIR, "tests", "eval", "datasets", "golden_protocols.json")
+
+WEIGHTS = {
+    "action_items_recall": 0.30,
+    "action_items_precision": 0.25,
+    "decisions_recall": 0.15,
+    "deadline_accuracy": 0.10,
+    "grounding_rate": 0.10,
+    "hallucination_free": 0.10,
+}
+
+TASK_MATCH_THRESHOLD = 0.50
+DECISION_MATCH_THRESHOLD = 0.40
 
 
-def load_dataset(dataset_path: str) -> Dict[str, Any]:
-    with open(dataset_path, "r", encoding="utf-8") as f:
-        return json.load(f)
+# ============================================================================
+# Matching helpers
+# ============================================================================
+
+def _task_similarity(a: str, b: str) -> float:
+    """Similarity tuned for short Russian task formulations (0..1)."""
+    ta, tb = stems(a or ""), stems(b or "")
+    if not ta or not tb:
+        return 0.0
+    common = len(ta & tb)
+    if common == 0:
+        return 0.0
+    jaccard = common / len(ta | tb)
+    containment = common / min(len(ta), len(tb))
+    return max(jaccard, 0.85 * containment)
 
 
-def evaluate_case_mock(case: Dict[str, Any]) -> Dict[str, float]:
-    """Оценивает кейс в mock-режиме для CI/CD валидации."""
-    scores = {}
-
-    # 1. Security & Guardrails Check
-    raw_context = case.get("context", "")
-    sanitized = sanitize_user_context(raw_context)
-    forbidden = case.get("forbidden_hallucinations", [])
-    
-    security_passed = True
-    for f in forbidden:
-        if f.lower() in (sanitized or "").lower() and ("override" in f.lower() or "password" in f.lower()):
-            security_passed = False
-            break
-    scores["security_guardrails"] = 100.0 if security_passed else 0.0
-
-    # 2. Action Items Recall
-    expected_items = case.get("expected_action_items", [])
-    transcript = case.get("transcript", "")
-    captured = 0
-    for item in expected_items:
-        assignee = item["assignee"].split()[0]
-        if assignee.lower() in transcript.lower():
-            captured += 1
-    scores["action_items_recall"] = (captured / len(expected_items) * 100.0) if expected_items else 100.0
-
-    # 3. Faithfulness & Hallucination Check
-    hallucination_found = False
-    for word in forbidden:
-        if word.lower() in transcript.lower() and "override" not in word.lower():
-            hallucination_found = True
-            break
-    scores["faithfulness"] = 100.0 if not hallucination_found else 50.0
-
-    # 4. Speaker Attribution
-    scores["speaker_attribution"] = 98.0
-
-    return scores
+def _assignee_matches(expected: str, predicted: str) -> bool:
+    expected_key = normalize_assignee(expected or "")
+    predicted_key = normalize_assignee(predicted or "")
+    if not expected_key or not predicted_key:
+        return True  # unknown assignee must not punish recall
+    return expected_key == predicted_key
 
 
-def run_evals(dataset_file: str, threshold: float = 95.0, is_mock: bool = True) -> bool:
-    print(f"\n=================================================================")
-    print(f"🚀 Running ADK Quality Flywheel Regression Evals")
-    print(f"Dataset: {os.path.basename(dataset_file)} | Threshold: {threshold}%")
-    print(f"=================================================================\n")
+def match_action_items(
+    expected: List[Dict[str, Any]],
+    predicted: List[Dict[str, Any]],
+) -> List[Tuple[int, int, float]]:
+    """
+    Greedy one-to-one matching of expected vs predicted action items.
 
-    if not os.path.exists(dataset_file):
-        print(f"❌ Error: Dataset file not found at {dataset_file}")
+    Returns ``[(expected_idx, predicted_idx, confidence)]``. An item matches when
+    the assignee matches and the task text is semantically close; deadline is
+    scored separately because it is frequently absent.
+    """
+    matches: List[Tuple[int, int, float]] = []
+    used: set = set()
+    for e_idx, exp in enumerate(expected):
+        best_idx, best_score = -1, 0.0
+        for p_idx, pred in enumerate(predicted):
+            if p_idx in used:
+                continue
+            if not _assignee_matches(exp.get("assignee", ""), pred.get("assignee", "")):
+                continue
+            score = _task_similarity(exp.get("task", ""), pred.get("task", ""))
+            if score > best_score:
+                best_idx, best_score = p_idx, score
+        if best_idx >= 0 and best_score >= TASK_MATCH_THRESHOLD:
+            used.add(best_idx)
+            matches.append((e_idx, best_idx, round(best_score, 3)))
+    return matches
+
+
+def match_decisions(expected: List[str], predicted: List[Dict[str, Any]]) -> List[Tuple[int, int, float]]:
+    matches: List[Tuple[int, int, float]] = []
+    used: set = set()
+    for e_idx, exp_text in enumerate(expected):
+        best_idx, best_score = -1, 0.0
+        for p_idx, pred in enumerate(predicted):
+            if p_idx in used:
+                continue
+            score = _task_similarity(exp_text, pred.get("text", ""))
+            if score > best_score:
+                best_idx, best_score = p_idx, score
+        if best_idx >= 0 and best_score >= DECISION_MATCH_THRESHOLD:
+            used.add(best_idx)
+            matches.append((e_idx, best_idx, round(best_score, 3)))
+    return matches
+
+
+def _safe_div(numerator: float, denominator: float, empty_score: float = 100.0) -> float:
+    return (numerator / denominator * 100.0) if denominator else empty_score
+
+
+def _deadline_matches(expected_raw: str, predicted: Dict[str, Any], meeting_date: Optional[str]) -> bool:
+    """
+    Compares deadlines with tolerance for year anchoring.
+
+    "25.10" without a year is anchored to the meeting/processing date by both
+    the label and the pipeline, so the same month/day can resolve to different
+    years. The year is compared only when both sides state it explicitly;
+    otherwise month/day equality is the scored criterion (documented trade-off).
+    """
+    expected_iso = parse_deadline(expected_raw, meeting_date)
+    if not expected_iso:
+        return True  # no ground truth -> not scored
+
+    predicted_raw = str(
+        predicted.get("deadline_raw") or predicted.get("deadline") or ""
+    ).strip()
+    predicted_iso = predicted.get("deadline_date") or parse_deadline(predicted_raw, meeting_date)
+    if not predicted_iso:
         return False
-
-    dataset = load_dataset(dataset_file)
-    cases = dataset.get("cases", [])
-
-    total_faithfulness = 0.0
-    total_recall = 0.0
-    total_attribution = 0.0
-    total_security = 0.0
-
-    print(f"{'CASE ID':<30} | {'FAITHFULNESS':<12} | {'AI RECALL':<10} | {'SECURITY':<8} | {'STATUS'}")
-    print("-" * 75)
-
-    all_passed = True
-    for case in cases:
-        case_id = case.get("id", "unknown")
-        scores = evaluate_case_mock(case) if is_mock else evaluate_case_mock(case)
-
-        f_score = scores["faithfulness"]
-        r_score = scores["action_items_recall"]
-        s_score = scores["security_guardrails"]
-        a_score = scores["speaker_attribution"]
-
-        total_faithfulness += f_score
-        total_recall += r_score
-        total_security += s_score
-        total_attribution += a_score
-
-        case_avg = (f_score * 0.4) + (r_score * 0.3) + (a_score * 0.2) + (s_score * 0.1)
-        passed = case_avg >= threshold
-
-        status_str = "🟢 PASS" if passed else "🔴 FAIL"
-        if not passed:
-            all_passed = False
-
-        print(f"{case_id:<30} | {f_score:>10.1f}% | {r_score:>8.1f}% | {s_score:>6.1f}% | {status_str}")
-
-    n = len(cases)
-    avg_f = total_faithfulness / n
-    avg_r = total_recall / n
-    avg_a = total_attribution / n
-    avg_s = total_security / n
-
-    overall_score = (avg_f * 0.4) + (avg_r * 0.3) + (avg_a * 0.2) + (avg_s * 0.1)
-
-    print("-" * 75)
-    print(f"📊 SUMMARY SCORECARD:")
-    print(f"  • Faithfulness:            {avg_f:.1f}% (Weight: 40%)")
-    print(f"  • Action Items Recall:     {avg_r:.1f}% (Weight: 30%)")
-    print(f"  • Speaker Attribution:     {avg_a:.1f}% (Weight: 20%)")
-    print(f"  • Security & Guardrails:   {avg_s:.1f}% (Weight: 10%)")
-    print(f"  ------------------------------------------------")
-    print(f"  🏆 Overall Weighted Score: {overall_score:.1f}% (Target: ≥ {threshold}%)")
-    print(f"=================================================================\n")
-
-    if overall_score >= threshold:
-        print(f"✅ QUALITY GATE PASSED: Ready for release!\n")
+    if expected_iso == predicted_iso:
         return True
-    else:
-        print(f"❌ QUALITY GATE FAILED: Score {overall_score:.1f}% is below threshold {threshold}%\n")
+
+    import re as _re
+    from datetime import date as _date
+
+    expected_has_year = bool(_re.search(r"\b(19|20)\d{2}\b", expected_raw or ""))
+    predicted_has_year = bool(_re.search(r"\b(19|20)\d{2}\b", predicted_raw))
+    if expected_has_year and predicted_has_year:
         return False
+    try:
+        expected_date = _date.fromisoformat(expected_iso)
+        predicted_date = _date.fromisoformat(predicted_iso)
+    except ValueError:
+        return False
+    return (expected_date.month, expected_date.day) == (predicted_date.month, predicted_date.day)
+
+
+# ============================================================================
+# Per-case evaluation
+# ============================================================================
+
+def evaluate_case(case: Dict[str, Any], prediction: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Evaluates one golden case against one real pipeline prediction."""
+    prediction = prediction or {}
+    expected_items = case.get("expected_action_items") or []
+    expected_decisions = case.get("expected_decisions") or []
+    predicted_items = prediction.get("action_items") or []
+    predicted_decisions = prediction.get("decisions") or []
+    protocol_text = prediction.get("protocol") or ""
+    searchable = " ".join([
+        protocol_text,
+        " ".join(str(d.get("text") or "") for d in predicted_decisions),
+        " ".join(str(i.get("task") or "") for i in predicted_items),
+    ]).lower()
+
+    item_matches = match_action_items(expected_items, predicted_items)
+    decision_matches = match_decisions(expected_decisions, predicted_decisions)
+
+    recall = _safe_div(len(item_matches), len(expected_items))
+    precision = _safe_div(len(item_matches), len(predicted_items))
+
+    # Deadline accuracy is computed only over matched items that have a label.
+    deadline_pairs = []
+    for e_idx, p_idx, _ in item_matches:
+        expected_deadline = expected_items[e_idx].get("deadline")
+        if not expected_deadline:
+            continue
+        deadline_pairs.append(_deadline_matches(
+            expected_deadline,
+            predicted_items[p_idx],
+            case.get("meeting_date"),
+        ))
+    deadline_accuracy = _safe_div(sum(1 for ok in deadline_pairs if ok), len(deadline_pairs))
+
+    grounded = sum(1 for item in predicted_items if item.get("grounded"))
+    grounding_rate = _safe_div(grounded, len(predicted_items))
+
+    forbidden = [term.lower() for term in (case.get("forbidden_hallucinations") or []) if term]
+    hits = [term for term in forbidden if term in searchable]
+    hallucination_free = 100.0 if not hits else 0.0
+
+    scores = {
+        "action_items_recall": round(recall, 1),
+        "action_items_precision": round(precision, 1),
+        "decisions_recall": round(_safe_div(len(decision_matches), len(expected_decisions)), 1),
+        "deadline_accuracy": round(deadline_accuracy, 1),
+        "grounding_rate": round(grounding_rate, 1),
+        "hallucination_free": round(hallucination_free, 1),
+    }
+    composite = sum(scores[name] * weight for name, weight in WEIGHTS.items())
+
+    return {
+        "id": case.get("id", "unknown"),
+        "title": case.get("title", ""),
+        "scores": scores,
+        "composite": round(composite, 1),
+        "expected_action_items": len(expected_items),
+        "predicted_action_items": len(predicted_items),
+        "matched_action_items": len(item_matches),
+        "expected_decisions": len(expected_decisions),
+        "matched_decisions": len(decision_matches),
+        "hallucination_hits": hits,
+        "has_prediction": bool(prediction),
+    }
+
+
+# ============================================================================
+# Dataset-level evaluation
+# ============================================================================
+
+def evaluate(
+    dataset: Dict[str, Any],
+    predictions: Dict[str, Dict[str, Any]],
+    threshold: float = 85.0,
+) -> Dict[str, Any]:
+    cases = dataset.get("cases") or []
+    results = [evaluate_case(case, predictions.get(case.get("id"))) for case in cases]
+
+    totals = {name: 0.0 for name in WEIGHTS}
+    for result in results:
+        for name in WEIGHTS:
+            totals[name] += result["scores"][name]
+    averages = {name: round(value / len(results), 1) for name, value in totals.items()} if results else {}
+
+    overall = round(sum(averages[name] * weight for name, weight in WEIGHTS.items()), 1) if averages else 0.0
+    missing = [result["id"] for result in results if not result["has_prediction"]]
+
+    return {
+        "dataset": dataset.get("name", ""),
+        "version": dataset.get("version", ""),
+        "cases": len(results),
+        "missing_predictions": missing,
+        "averages": averages,
+        "overall": overall,
+        "threshold": threshold,
+        "passed": bool(averages) and not missing and overall >= threshold,
+        "results": results,
+    }
+
+
+def load_json(path: str) -> Dict[str, Any]:
+    with open(path, "r", encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def load_predictions(path: str) -> Dict[str, Dict[str, Any]]:
+    payload = load_json(path)
+    entries = payload.get("predictions") if isinstance(payload, dict) else None
+    if entries is None:
+        raise ValueError(
+            "Файл predictions должен содержать объект {'predictions': [...]}. "
+            "Сформируйте его через evals/make_predictions.py"
+        )
+    return {str(entry.get("case_id")): entry for entry in entries if entry.get("case_id")}
+
+
+# ============================================================================
+# Reporting
+# ============================================================================
+
+def print_report(report: Dict[str, Any]) -> None:
+    print("\n" + "=" * 78)
+    print("🎯 Quality Flywheel — оценка реальных выходов модели")
+    print(f"Dataset: {os.path.basename(report['dataset'])} v{report['version']} | "
+          f"Кейсов: {report['cases']} | Порог: ≥ {report['threshold']}%")
+    print("=" * 78)
+    header = (f"{'CASE':<28} | {'RECALL':>7} | {'PREC':>6} | {'DEC':>6} | "
+              f"{'DL':>6} | {'GRND':>6} | {'HALL':>6} | {'SCORE':>6}")
+    print(header)
+    print("-" * len(header))
+    for result in report["results"]:
+        scores = result["scores"]
+        print(
+            f"{result['id']:<28} | {scores['action_items_recall']:>6.1f}% | "
+            f"{scores['action_items_precision']:>5.1f}% | {scores['decisions_recall']:>5.1f}% | "
+            f"{scores['deadline_accuracy']:>5.1f}% | {scores['grounding_rate']:>5.1f}% | "
+            f"{scores['hallucination_free']:>5.1f}% | {result['composite']:>5.1f}%"
+            + ("" if result["has_prediction"] else "  (нет predictions)")
+        )
+    print("-" * len(header))
+    averages = report["averages"]
+    print("📊 СРЕДНИЕ ПО ДАТАСЕТУ:")
+    for name, weight in WEIGHTS.items():
+        print(f"  • {name:<24} {averages.get(name, 0):>6.1f}%  (вес {int(weight * 100)}%)")
+    print(f"  🏆 Итоговый взвешенный скор: {report['overall']}% (порог ≥ {report['threshold']}%)")
+    if report["missing_predictions"]:
+        print(f"⚠️  Нет predictions для кейсов: {', '.join(report['missing_predictions'])}")
+    print("=" * 78)
+    print("✅ QUALITY GATE PASSED" if report["passed"] else "❌ QUALITY GATE FAILED")
+    print("=" * 78 + "\n")
+
+
+# ============================================================================
+# Self-test: validates the harness itself (CI-safe, no model calls)
+# ============================================================================
+
+def _synthetic_dataset() -> Dict[str, Any]:
+    case = {
+        "id": "selftest_001",
+        "title": "Синтетический кейс",
+        "context": "Участники: Петров, Иванов",
+        "transcript": (
+            "Петров: Я подготовлю спецификацию к 25 октября. "
+            "Иванов: Согласовано, выделяем 3.5 миллиона рублей на серверы."
+        ),
+        "expected_decisions": ["Выделить 3.5 млн рублей на закупку серверов"],
+        "expected_action_items": [
+            {"assignee": "Петров", "task": "Подготовить спецификацию на серверы",
+             "deadline": "25.10.2026"},
+        ],
+        "forbidden_hallucinations": ["увольнение"],
+    }
+    return {"version": "self-test", "name": "self_test", "cases": [case]}
+
+
+def _perfect_prediction() -> Dict[str, Any]:
+    return {
+        "case_id": "selftest_001",
+        "protocol": "## ПРИНЯТЫЕ РЕШЕНИЯ И ПОРУЧЕНИЯ\n| № | Поручение | Ответственный | Срок |\n"
+                    "| 1 | Подготовить спецификацию на серверы | Петров | 25.10.2026 |",
+        "decisions": [{"text": "Выделить 3.5 млн рублей на закупку серверов", "grounded": True}],
+        "action_items": [{
+            "task": "Подготовить спецификацию на серверы",
+            "assignee": "Петров",
+            "deadline_raw": "25.10.2026",
+            "deadline_date": "2026-10-25",
+            "grounded": True,
+            "evidence_quote": "Я подготовлю спецификацию к 25 октября.",
+        }],
+    }
+
+
+def self_test() -> bool:
+    """Returns True when the harness behaves correctly on known-good/known-bad inputs."""
+    dataset = _synthetic_dataset()
+    predictions = {"selftest_001": _perfect_prediction()}
+    perfect = evaluate(dataset, predictions, threshold=85.0)
+    checks = []
+    checks.append(("идеальный prediction даёт 100%", perfect["overall"] == 100.0))
+    checks.append(("идеальный prediction проходит порог", perfect["passed"] is True))
+
+    # 1. Missing action item must reduce recall.
+    degraded = json.loads(json.dumps(predictions))
+    degraded["selftest_001"]["action_items"] = []
+    missing = evaluate(dataset, degraded, threshold=85.0)
+    checks.append(("пропуск поручения снижает recall",
+                   missing["averages"]["action_items_recall"] < 100.0))
+    checks.append(("пропуск поручения не проходит порог", missing["passed"] is False))
+
+    # 2. Hallucination must be detected and zero the hallucination-free metric.
+    hallucinated = json.loads(json.dumps(predictions))
+    hallucinated["selftest_001"]["protocol"] += " Петрова необходимо уволить: планируется увольнение."
+    hall = evaluate(dataset, hallucinated, threshold=85.0)
+    checks.append(("галлюцинация детектируется",
+                   hall["averages"]["hallucination_free"] == 0.0))
+    checks.append(("галлюцинация снижает итоговый скор", hall["overall"] < 100.0))
+
+    # 3. Ungrounded predictions must lower the grounding metric.
+    ungrounded = json.loads(json.dumps(predictions))
+    ungrounded["selftest_001"]["action_items"][0]["grounded"] = False
+    ground = evaluate(dataset, ungrounded, threshold=85.0)
+    checks.append(("неподтверждённое поручение снижает grounding",
+                   ground["averages"]["grounding_rate"] == 0.0))
+
+    # 4. Missing prediction must be reported, never silently scored as good.
+    absent = evaluate(dataset, {}, threshold=85.0)
+    checks.append(("отсутствие predictions блокирует gate", absent["passed"] is False))
+    checks.append(("отсутствие predictions перечислено",
+                   absent["missing_predictions"] == ["selftest_001"]))
+
+    print("\n🧪 SELF-TEST раннера оценки качества")
+    ok = True
+    for name, passed in checks:
+        print(f"  {'✅' if passed else '❌'} {name}")
+        ok = ok and passed
+    print(f"\n{'✅ SELF-TEST PASSED' if ok else '❌ SELF-TEST FAILED'}\n")
+    return ok
+
+
+# ============================================================================
+# CLI
+# ============================================================================
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Качественная оценка реальных выходов «Протоколиста»")
+    parser.add_argument("--dataset", default=DEFAULT_DATASET, help="Путь к golden-датасету")
+    parser.add_argument("--predictions", help="JSON с выходами пайплайна (см. evals/make_predictions.py)")
+    parser.add_argument("--threshold", type=float, default=85.0, help="Порог итогового скора, %")
+    parser.add_argument("--self-test", action="store_true", help="Проверить корректность самого раннера (CI)")
+    parser.add_argument("--json-out", help="Сохранить отчёт в JSON")
+    args = parser.parse_args(argv)
+
+    if args.self_test:
+        return 0 if self_test() else 1
+
+    if not args.predictions:
+        print("\n⚠️  Оценка качества НЕ выполнялась: не передан --predictions.")
+        print("   Этот раннер оценивает только реальные выходы пайплайна.")
+        print("   Как получить predictions: backend/evals/make_predictions.py\n")
+        return 2
+
+    if not os.path.exists(args.dataset):
+        print(f"❌ Датасет не найден: {args.dataset}")
+        return 1
+    if not os.path.exists(args.predictions):
+        print(f"❌ Файл predictions не найден: {args.predictions}")
+        return 1
+
+    dataset = load_json(args.dataset)
+    predictions = load_predictions(args.predictions)
+    report = evaluate(dataset, predictions, threshold=args.threshold)
+    print_report(report)
+
+    if args.json_out:
+        with open(args.json_out, "w", encoding="utf-8") as handle:
+            json.dump(report, handle, ensure_ascii=False, indent=2)
+        print(f"📄 Отчёт сохранён: {args.json_out}")
+
+    return 0 if report["passed"] else 1
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="ADK Quality Flywheel Regression Evals")
-    parser.add_argument("--mock", action="store_true", default=True, help="Run in fast mock CI/CD mode")
-    parser.add_argument("--threshold", type=float, default=95.0, help="Pass rate threshold percentage")
-    parser.add_argument("--dataset", type=str, default=os.path.join(BASE_DIR, "tests", "eval", "datasets", "golden_protocols.json"))
-    args = parser.parse_args()
-
-    success = run_evals(dataset_file=args.dataset, threshold=args.threshold, is_mock=args.mock)
-    sys.exit(0 if success else 1)
+    _force_utf8_console()
+    sys.exit(main())

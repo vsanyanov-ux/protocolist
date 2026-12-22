@@ -164,10 +164,7 @@ class TestPipeline:
 
     def test_second_meeting_uses_memory(self, workspace, registry):
         asyncio.run(run_once(FakeProvider(), "meeting-1"))
-        with registry._connect() as conn:  # confirm first-meeting items
-            ids = [row["id"] for row in conn.execute(
-                "SELECT id FROM action_items WHERE meeting_id = 'meeting-1'"
-            )]
+        ids = [item["id"] for item in registry.list_action_items(meeting_id="meeting-1")]
         registry.confirm_items(ids)
 
         state = asyncio.run(run_once(FakeProvider(), "meeting-2"))

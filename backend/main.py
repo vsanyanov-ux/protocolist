@@ -38,7 +38,6 @@ from exceptions import HardwareError, ProviderQuotaError, ProviderNetworkError
 # ADK Core Architecture Imports
 from core.tools import get_agent_tool_declarations, TOOLS_REGISTRY
 from core.adk_runtime import SessionContext, MeetingState, ADKAgentRunner
-from core.decision_store import get_decision_store
 from api_registry import router as registry_router
 
 load_dotenv()
@@ -698,7 +697,6 @@ async def run_full_pipeline(
 
     trace = None
     try:
-        from langfuse_client import PipelineTrace
         trace = PipelineTrace(
             file_id=file_id, 
             filename=os.path.basename(local_path), 
@@ -707,7 +705,20 @@ async def run_full_pipeline(
             session_id=session.session_id
         )
         with trace:
-            await runner.run(session=session, state=state, context=context, trace=trace)
+            try:
+                await runner.run(session=session, state=state, context=context, trace=trace)
+            except HardwareError as hardware_error:
+                # 3-tier hardware fallback: a CUDA failure must not kill the task,
+                # it is retried once with the provider forced to CPU.
+                logger.warning(
+                    f"--- HARDWARE FALLBACK: {hardware_error}. Retrying task {file_id} on CPU ---"
+                )
+                current_provider = get_provider(provider_type, device="cpu")
+                runner.ai_provider = current_provider
+                state.status = "starting"
+                state.progress_message = "Оборудование GPU недоступно. Повторная обработка на CPU..."
+                status_manager.update(file_id, state.to_persistence_dict())
+                await runner.run(session=session, state=state, context=context, trace=trace)
             
             # Smart VRAM Cleanup
             active_count = status_manager.get_all_active_count()

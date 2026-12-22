@@ -129,18 +129,6 @@ def stems(text: str) -> set:
     return {stem_token(t) for t in tokenize(text)} or set()
 
 
-def _token_set(text: str) -> set:
-    return stems(text)
-
-
-def _similarity(a: str, b: str) -> float:
-    """Jaccard similarity over stemmed token sets."""
-    ta, tb = stems(a), stems(b)
-    if not ta or not tb:
-        return 0.0
-    return len(ta & tb) / len(ta | tb)
-
-
 def _is_duplicate(a: str, b: str, threshold: float = 0.8) -> bool:
     """
     Duplicate detection for decisions/tasks.

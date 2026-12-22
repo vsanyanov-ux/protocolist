@@ -53,3 +53,8 @@ yarn-error.log*
 # Nginx Proxy Manager
 npm_data/
 letsencrypt/
+# Test fixtures: small synthetic media/docx committed intentionally for e2e tests
+!backend/tests/test_assets/*.aac
+!backend/tests/test_assets/*.mp4
+!backend/tests/test_assets/*.docx
+

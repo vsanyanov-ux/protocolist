@@ -24,26 +24,33 @@ def poll_status(file_id, timeout=20):
 async def test_hardware_fallback():
     """Verify that system falls back from GPU to CPU on HardwareError."""
     # Create dummy audio file to trigger STT path
-    test_file = "fallback_test.mp3"
+    test_file = os.path.abspath("fallback_test.mp3")
     with open(test_file, "wb") as f:
-        f.write(b"ID3\x03\x00\x00\x00\x00\x00\x00") # Dummy MP3 header
+        f.write(b"ID3\x03\x00\x00\x00\x00\x00\x00")  # Dummy MP3 header
 
     try:
-        with patch("main.get_provider") as mock_get_provider:
-            # 1. GPU Provider (fails)
+        with patch("main.get_provider") as mock_get_provider, \
+             patch("core.tools.normalize_file") as mock_normalize:
+            # Normalization is faked: it must return an existing path so that
+            # the transcribe pre-flight check passes.
+            mock_normalize.return_value = {"type": "audio", "path": test_file}
+
+            # 1. GPU Provider (fails with HardwareError)
             gpu_provider = MagicMock()
             gpu_provider.name = "local-gpu"
-            gpu_provider.transcribe_audio = AsyncMock(side_effect=HardwareError("GPU is dead", device="cuda"))
-            
-            # 2. CPU Provider (succeeds)
+            gpu_provider.transcribe_audio = AsyncMock(
+                side_effect=HardwareError("GPU is dead", device="cuda")
+            )
+
+            # 2. CPU Provider (the fallback that must finish the task)
             cpu_provider = MagicMock()
             cpu_provider.name = "local-cpu"
-            cpu_provider.transcribe_audio = AsyncMock(return_value={"text": "Fallbacked transcription", "duration": 5})
+            cpu_provider.transcribe_audio = AsyncMock(return_value="Fallback transcription")
             cpu_provider.create_protocol = AsyncMock(return_value={
-                "text": "Final Protocol", 
-                "messages": [], 
-                "latency_ms": 100, 
-                "input_tokens": 10, 
+                "text": "Final Protocol",
+                "messages": [],
+                "latency_ms": 100,
+                "input_tokens": 10,
                 "output_tokens": 10
             })
             cpu_provider.verify_protocol = AsyncMock(return_value={
@@ -52,41 +59,26 @@ async def test_hardware_fallback():
                 "output_tokens": 5,
                 "scores": {"completeness": 5}
             })
-            
-            # 3. Yandex Provider (as backup fallback)
+
+            # 3. Yandex Provider (not needed, kept as a third-tier safety net)
             yandex_provider = MagicMock()
             yandex_provider.name = "yandex"
-            yandex_provider.transcribe_audio = AsyncMock(return_value={"text": "Cloud rescue", "duration": 10})
-            yandex_provider.create_protocol = AsyncMock(return_value={
-                "text": "Cloud Protocol", 
-                "messages": [], 
-                "latency_ms": 200, 
-                "input_tokens": 20, 
-                "output_tokens": 20
-            })
-            yandex_provider.verify_protocol = AsyncMock(return_value={
-                "verification_report": "Cloud OK",
-                "input_tokens": 15,
-                "output_tokens": 15,
-                "scores": {"completeness": 5}
-            })
 
-            # side_effect allows sequential returns
             mock_get_provider.side_effect = [gpu_provider, cpu_provider, yandex_provider]
 
             with open(test_file, "rb") as f:
                 response = client.post(
                     "/process-meeting",
                     files={"file": ("fallback.mp3", f, "audio/mpeg")},
-                    data={"provider": "local"}
+                    data={"provider": "local", "send_email": "false"}
                 )
-            
+
             assert response.status_code == 200
             file_id = response.json()["file_id"]
-            
+
             status = poll_status(file_id)
-            assert status["status"] == "completed"
-            
+            assert status["status"] == "completed", status.get("message")
+
             # Verify that get_provider was called twice (once for GPU, once for CPU)
             assert mock_get_provider.call_count >= 2
     finally:

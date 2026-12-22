@@ -33,6 +33,11 @@ jobs:
           cd backend
           python -m pytest
 
+      - name: Quality Flywheel harness self-test
+        run: |
+          cd backend
+          python evals/run_regression_evals.py --self-test
+
   frontend-check:
     name: Frontend Lint & Test
     runs-on: ubuntu-latest
