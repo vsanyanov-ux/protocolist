@@ -48,6 +48,7 @@ class VerifyProtocolInput(BaseModel):
 
 class GenerateDocxInput(BaseModel):
     protocol_text: Optional[str] = Field("", description="Markdown-текст протокола для конвертации в официальный DOCX документ")
+    metadata: Optional[Dict[str, Any]] = Field(None, description="Реквизиты ГОСТ Р 7.0.97-2016 (organization, date, reg_number, location, title, chairperson, secretary)")
 
 
 class SendEmailInput(BaseModel):
@@ -130,8 +131,8 @@ async def tool_verify_protocol(params: VerifyProtocolInput, ai_provider: Any = N
 
 
 async def tool_generate_docx(params: GenerateDocxInput, **kwargs) -> Dict[str, Any]:
-    """Создает корпоративный DOCX документ по стандартам ГОСТ."""
-    docx_path = await asyncio.to_thread(generate_docx, params.protocol_text)
+    """Создает корпоративный DOCX документ по стандартам ГОСТ Р 7.0.97-2016."""
+    docx_path = await asyncio.to_thread(generate_docx, params.protocol_text, params.metadata)
     return {"docx_path": docx_path}
 
 
