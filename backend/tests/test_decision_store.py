@@ -138,15 +138,26 @@ class TestOverdue:
         store.update_item_status(item_id, "done")
         assert store.list_action_items(overdue=True) == []
 
-    def test_proposed_items_count_as_overdue_but_unconfirmed(self, store):
+    def test_proposed_items_stay_out_of_control_digest(self, store):
+        """Unconfirmed model suggestions must not reach the actionable digest."""
         yesterday = (date.today() - timedelta(days=1)).isoformat()
         artifact = StructuredArtifact(
             action_items=[ActionItemDraft(task="Задача", deadline_date=yesterday, deadline_raw="вчера")],
         )
         store.save_artifact("m1", artifact, meeting_date=MEETING_DATE)
+        # List-level filter still reports the raw property of the item...
         assert len(store.list_action_items(overdue=True)) == 1
+        # ...but the control loop only acts on confirmed items.
         digest = store.digest()
+        assert digest["counts"]["overdue"] == 0
+        assert digest["counts"]["due_soon"] == 0
         assert digest["counts"]["unconfirmed"] == 1
+        assert store.stats()["overdue"] == 0
+
+        item_id = store.list_action_items(meeting_id="m1")[0]["id"]
+        store.confirm_items([item_id])
+        assert store.digest()["counts"]["overdue"] == 1
+        assert store.stats()["overdue"] == 1
 
 
 class TestIdempotency:
@@ -179,15 +190,34 @@ class TestIdempotency:
         ids = {item["id"] for item in store.list_action_items(meeting_id="m1")}
         assert confirmed["id"] in ids
 
+    def test_stale_decisions_are_removed_on_resave(self, store):
+        store.save_artifact("m1", make_artifact(), meeting_date=MEETING_DATE)
+        assert len(store.list_decisions(meeting_id="m1")) == 1
+
+        revised = StructuredArtifact(
+            decisions=[DecisionDraft(text="Согласовать бюджет на серверы до конца квартала", grounded=True)],
+            action_items=make_artifact().action_items,
+        )
+        store.save_artifact("m1", revised, meeting_date=MEETING_DATE)
+
+        decisions = store.list_decisions(meeting_id="m1")
+        assert len(decisions) == 1
+        assert "Согласовать бюджет" in decisions[0]["text"]
+        # The superseded decision must not leak into future meeting memory.
+        assert all("3.5 млн" not in d["text"] for d in decisions)
+
 
 class TestDigestAndStats:
     def test_digest_structure(self, store):
         store.save_artifact("m1", make_artifact(), title="Бюджет", meeting_date=MEETING_DATE)
-        # 2026-10-25 is 24 days away -> neither overdue nor due soon.
+        # Proposed items are not part of the actionable control loop yet.
         digest = store.digest(today="2026-10-01")
         assert digest["today"] == "2026-10-01"
         assert digest["counts"] == {"overdue": 0, "due_soon": 0, "open": 0, "unconfirmed": 2}
         assert digest["recent_meetings"][0]["id"] == "m1"
+
+        for item in store.list_action_items(meeting_id="m1"):
+            store.confirm_items([item["id"]])
 
         # 2026-10-21 -> 2026-10-25 falls into the 7-day horizon.
         near = store.digest(today="2026-10-21")
@@ -196,12 +226,13 @@ class TestDigestAndStats:
 
     def test_digest_overdue(self, store):
         store.save_artifact("m1", make_artifact(), title="Бюджет", meeting_date=MEETING_DATE)
+        for item in store.list_action_items(meeting_id="m1"):
+            store.confirm_items([item["id"]])
         digest = store.digest(today="2026-11-10")
         assert digest["counts"]["overdue"] == 1
         assert digest["overdue"][0]["assignee_key"] == "петров"
-        # Proposed items are not "open" until confirmed by an operator.
-        assert digest["counts"]["open"] == 0
-        assert digest["by_assignee"] == []
+        assert digest["counts"]["open"] == 2
+        assert digest["by_assignee"][0]["overdue"] == 1
 
     def test_digest_assignee_load_after_confirmation(self, store):
         store.save_artifact("m1", make_artifact(), meeting_date=MEETING_DATE)

@@ -25,6 +25,7 @@ TRANSCRIPT = (
 PROTOCOL = """## ОБЩАЯ ИНФОРМАЦИЯ
 Организация: АО «ЦНИИТМАШ»
 Тема: Согласование бюджета на Q4
+Дата: 05.03.2026
 
 ## УЧАСТНИКИ
 Иванов И.И. — генеральный директор
@@ -149,6 +150,10 @@ class TestPipeline:
         assert len(state.action_items) == 2
         assert state.action_items[0]["grounded"] is True
         assert state.action_items[0]["assignee_key"] == "петров"
+        # Deadlines must be anchored to the meeting date (05.03.2026 -> 25.10.2026),
+        # not to the processing date (which would roll them to the next year).
+        assert state.meeting_date == "2026-03-05"
+        assert state.action_items[0]["deadline_date"] == "2026-10-25"
         assert state.docx_path and os.path.exists(state.docx_path)
         # No history yet -> no execution-control section
         assert "ХОД ИСПОЛНЕНИЯ" not in state.protocol_markdown

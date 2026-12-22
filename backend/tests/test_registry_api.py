@@ -171,6 +171,26 @@ class TestControlLoop:
         assert response.content
         assert client.get("/registry/export.xlsx", params={"format": "pdf"}).status_code == 422
 
+    def test_export_neutralizes_formula_prefixes(self, store, client):
+        artifact = StructuredArtifact(
+            action_items=[ActionItemDraft(
+                task='=HYPERLINK("http://evil.example","клик")',
+                assignee="+Петров",
+                assignee_key="петров",
+                deadline_raw="к 25.10",
+                grounded=True,
+            )],
+        )
+        store.save_artifact("m1", artifact, title="Бюджет Q4", meeting_date=MEETING_DATE)
+
+        response = client.get("/registry/export.xlsx", params={"format": "csv"})
+        body = response.content.decode("utf-8-sig")
+        assert "'=HYPERLINK" in body
+        assert "'+Петров" in body
+        # No cell may start with a raw formula character.
+        assert "\n=HYPERLINK" not in body
+        assert "\n+Петров" not in body
+
     def test_stats_after_updates(self, store, client):
         seed(store)
         stats = client.get("/registry/stats").json()

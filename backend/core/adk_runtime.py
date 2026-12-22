@@ -283,6 +283,13 @@ class ADKAgentRunner:
                         state.scores = audit_data.get("scores", {})
 
                         # ----------------------------------------------------
+                        # Шаг 5.4: Метаданные совещания (дата/тема/участники)
+                        # ----------------------------------------------------
+                        # Must run BEFORE extraction: yearless and relative
+                        # deadlines are anchored to the meeting date, not to today.
+                        self._refresh_meeting_metadata(state)
+
+                        # ----------------------------------------------------
                         # Шаг 5.5: Структурирование решений (Tool: extract_decisions)
                         # ----------------------------------------------------
                         update_state("extracting", "Извлечение решений и поручений...")
@@ -324,9 +331,8 @@ class ADKAgentRunner:
                 # Освобождение GPU
 
                 # ----------------------------------------------------
-                # Шаг 6: Метаданные совещания и DOCX (Tool: generate_docx)
+                # Шаг 6: DOCX (Tool: generate_docx)
                 # ----------------------------------------------------
-                self._refresh_meeting_metadata(state)
                 update_state("generating", "Создание официального DOCX документа...")
                 docx_res = await execute_tool_call(
                     "generate_docx",

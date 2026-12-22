@@ -210,6 +210,23 @@ def _registry_rows(store: DecisionStore) -> tuple:
     return items, decisions, meetings
 
 
+# Spreadsheet formula injection: a task/decision taken from a transcript may
+# start with "=", "+", "-" or "@". Written verbatim, Excel/openpyxl treats it as
+# a formula, so exported registry content could execute in the recipient's
+# spreadsheet. Prefixing with an apostrophe forces the cell to plain text.
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _safe_cell(value: object) -> str:
+    """Neutralizes spreadsheet formula prefixes in exported text values."""
+    if value is None:
+        return ""
+    text = str(value)
+    if text.startswith(_FORMULA_PREFIXES):
+        return "'" + text
+    return text
+
+
 def _export_csv(items: list) -> bytes:
     buffer = io.StringIO()
     writer = csv.writer(buffer, delimiter=";")
@@ -217,12 +234,12 @@ def _export_csv(items: list) -> bytes:
                      "Статус", "Просрочено, дн.", "Подтверждено стенограммой"])
     for item in items:
         writer.writerow([
-            item.get("meeting_title") or item.get("meeting_id") or "",
-            item.get("meeting_date") or "",
-            item.get("task") or "",
-            item.get("assignee") or "",
-            item.get("deadline_date") or item.get("deadline_raw") or "",
-            item.get("status") or "",
+            _safe_cell(item.get("meeting_title") or item.get("meeting_id")),
+            _safe_cell(item.get("meeting_date")),
+            _safe_cell(item.get("task")),
+            _safe_cell(item.get("assignee")),
+            _safe_cell(item.get("deadline_date") or item.get("deadline_raw")),
+            _safe_cell(item.get("status")),
             item.get("days_overdue") or 0,
             "да" if item.get("grounded") else "нет",
         ])
@@ -240,12 +257,12 @@ def _export_xlsx(items: list, decisions: list) -> bytes:
     sheet.append(headers)
     for item in items:
         sheet.append([
-            item.get("meeting_title") or item.get("meeting_id") or "",
-            item.get("meeting_date") or "",
-            item.get("task") or "",
-            item.get("assignee") or "",
-            item.get("deadline_date") or item.get("deadline_raw") or "",
-            item.get("status") or "",
+            _safe_cell(item.get("meeting_title") or item.get("meeting_id")),
+            _safe_cell(item.get("meeting_date")),
+            _safe_cell(item.get("task")),
+            _safe_cell(item.get("assignee")),
+            _safe_cell(item.get("deadline_date") or item.get("deadline_raw")),
+            _safe_cell(item.get("status")),
             item.get("days_overdue") or 0,
             "да" if item.get("grounded") else "нет",
         ])
@@ -257,9 +274,9 @@ def _export_xlsx(items: list, decisions: list) -> bytes:
     decisions_sheet.append(["Совещание", "Дата", "Решение", "Подтверждено"])
     for decision in decisions:
         decisions_sheet.append([
-            decision.get("meeting_title") or decision.get("meeting_id") or "",
-            decision.get("meeting_date") or "",
-            decision.get("text") or "",
+            _safe_cell(decision.get("meeting_title") or decision.get("meeting_id")),
+            _safe_cell(decision.get("meeting_date")),
+            _safe_cell(decision.get("text")),
             "да" if decision.get("grounded") else "нет",
         ])
     for column, width in zip("ABCD", (28, 12, 80, 14)):

@@ -274,6 +274,21 @@ class DecisionStore:
                     (meeting_id,),
                 )
 
+            # Decisions have no human lifecycle, so any decision that disappeared
+            # from the revised artifact must be removed: otherwise superseded
+            # decisions stay searchable and leak into future meeting memory.
+            keep_decision_ids = [
+                _decision_id(meeting_id, d.text) for d in artifact.decisions
+            ]
+            if keep_decision_ids:
+                placeholders = ",".join("?" * len(keep_decision_ids))
+                conn.execute(
+                    f"DELETE FROM decisions WHERE meeting_id = ? AND id NOT IN ({placeholders})",
+                    (meeting_id, *keep_decision_ids),
+                )
+            else:
+                conn.execute("DELETE FROM decisions WHERE meeting_id = ?", (meeting_id,))
+
         logger.info(
             f"[registry] Saved meeting {meeting_id}: {saved_decisions} decisions, "
             f"{saved_items} action items (method={artifact.method})"
@@ -532,8 +547,11 @@ class DecisionStore:
     def digest(self, due_soon_days: int = 7, today: Optional[str] = None) -> Dict[str, Any]:
         """
         Weekly control digest: overdue items, items due soon, unconfirmed items
-        and per-assignee load. This is what makes the product useful *between*
-        meetings.
+        and per-assignee load.
+
+        The control loop only acts on **confirmed** items: model-extracted
+        suggestions stay in ``proposed`` and appear in the ``unconfirmed``
+        section until an operator accepts them (human-in-the-loop).
         """
         today_date = date.fromisoformat(today) if today else date.today()
         today_iso = today_date.isoformat()
@@ -548,12 +566,12 @@ class DecisionStore:
                 "FROM action_items a LEFT JOIN meetings m ON m.id = a.meeting_id "
             )
             overdue = fetch(
-                base_select + "WHERE a.status IN ('open','proposed') AND a.deadline_date IS NOT NULL "
+                base_select + "WHERE a.status = 'open' AND a.deadline_date IS NOT NULL "
                 "AND a.deadline_date < ? ORDER BY a.deadline_date",
                 (today_iso,),
             )
             due_soon = fetch(
-                base_select + "WHERE a.status IN ('open','proposed') AND a.deadline_date IS NOT NULL "
+                base_select + "WHERE a.status = 'open' AND a.deadline_date IS NOT NULL "
                 "AND a.deadline_date >= ? AND a.deadline_date <= ? ORDER BY a.deadline_date",
                 (today_iso, horizon),
             )
@@ -609,7 +627,7 @@ class DecisionStore:
                 ).fetchall()
             }
             overdue = conn.execute(
-                "SELECT COUNT(*) FROM action_items WHERE status IN ('open','proposed') "
+                "SELECT COUNT(*) FROM action_items WHERE status = 'open' "
                 "AND deadline_date IS NOT NULL AND deadline_date < ?",
                 (_today_iso(),),
             ).fetchone()[0]
