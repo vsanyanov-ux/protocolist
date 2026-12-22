@@ -56,7 +56,6 @@ def _decision_id(meeting_id: str, text: str) -> str:
 
 class DecisionStore:
     """SQLite-backed registry of meetings, decisions and action items."""
-
     def __init__(self, db_path: Optional[str] = None):
         self.db_path = db_path or DEFAULT_DB_PATH
         os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
@@ -657,7 +656,7 @@ class DecisionStore:
         Embeddings are intentionally not required (offline-first deployment);
         the ranking is deterministic and unit-testable.
         """
-        from core.decisions import _similarity, normalize_assignee, tokenize
+        from core.decisions import normalize_assignee, stems
 
         query_text = f"{text} {participants}".strip()
         participants_keys = {
@@ -666,13 +665,25 @@ class DecisionStore:
         if not query_text:
             return []
 
+        query_stems = stems(query_text)
+        if not query_stems:
+            return []
+
         candidates = self.list_meetings(limit=200)
         scored: List[tuple] = []
         for meeting in candidates:
             if exclude_meeting_id and meeting["id"] == exclude_meeting_id:
                 continue
             haystack = f"{meeting.get('title') or ''} {meeting.get('topic') or ''} {meeting.get('participants') or ''}"
-            score = _similarity(query_text, haystack)
+            haystack_stems = stems(haystack)
+            if not haystack_stems:
+                continue
+            common = len(query_stems & haystack_stems)
+            # Coverage of the *meeting profile* by the query is the primary
+            # signal: a long transcript must still match a short meeting title.
+            coverage = common / len(haystack_stems)
+            jaccard = common / len(query_stems | haystack_stems)
+            score = 0.7 * coverage + 0.3 * jaccard
             if participants_keys:
                 meeting_participants = {
                     normalize_assignee(p)
@@ -696,3 +707,25 @@ class DecisionStore:
                 "action_items": meeting_detail.get("action_items", []),
             })
         return related
+
+
+# ============================================================================
+# Module-level singleton (FastAPI tools share one registry instance)
+# ============================================================================
+
+_STORE: Optional[DecisionStore] = None
+
+
+def get_decision_store() -> DecisionStore:
+    """Returns the process-wide registry, honouring ``DECISIONS_DB_PATH``."""
+    global _STORE
+    if _STORE is None:
+        _STORE = DecisionStore(db_path=os.getenv("DECISIONS_DB_PATH") or None)
+    return _STORE
+
+
+def reset_decision_store(db_path: Optional[str] = None) -> DecisionStore:
+    """Re-creates the singleton (used by tests and by the eval harness)."""
+    global _STORE
+    _STORE = DecisionStore(db_path=db_path)
+    return _STORE

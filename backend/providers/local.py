@@ -513,6 +513,52 @@ class LocalProvider(BaseAIProvider):
             "scores": scores
         }
 
+    async def extract_structured(
+        self,
+        transcription: str,
+        protocol: str,
+        context: Optional[str] = None,
+        trace: Any = None,
+    ) -> Optional[Dict[str, Any]]:
+        """LLM extraction of decisions/action items as JSON (registry pipeline)."""
+        from core.decisions import extract_json_block
+
+        transcription = transcription or ""
+        protocol = protocol or ""
+        if not protocol and not transcription:
+            return None
+
+        if self.device == "cuda":
+            await self._cleanup_memory()
+
+        fallback_system = (
+            "Ты — аналитик корпоративных совещаний. Верни СТРОГО JSON вида "
+            '{"decisions":[{"text":"...","evidence_quote":"..."}],'
+            '"action_items":[{"task":"...","assignee":"...","deadline":"...","evidence_quote":"..."}]}. '
+            "Только факты из стенограммы, без домыслов. Если срок не озвучен — 'Не указан'."
+        )
+        system_text = get_prompt("meeting_extract_structured", fallback=fallback_system)
+
+        user_prompt = get_prompt(
+            "meeting_extract_structured_user",
+            fallback="ПРОТОКОЛ:\n{{protocol}}\n\nСТЕНОГРАММА:\n{{transcription}}\n\nВерни только JSON.",
+        )
+        user_text = (
+            user_prompt.replace("{{protocol}}", protocol[:12000])
+            .replace("{{transcription}}", transcription[:12000])
+        )
+
+        messages = [{"role": "system", "content": system_text}, {"role": "user", "content": user_text}]
+        res = await self._call_ollama(messages, temperature=0.0)
+        text = res.get("text", "") or ""
+        if trace:
+            trace.log_generation(
+                messages, text, self.ollama_model, res.get("latency_ms", 0),
+                res.get("input_tokens", 0), res.get("output_tokens", 0),
+                "Structured Decision Extraction",
+            )
+        return extract_json_block(text)
+
     async def cleanup(self):
         """Forcefully release GPU resources."""
         if self.device == "cuda":

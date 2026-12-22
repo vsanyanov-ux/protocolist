@@ -11,11 +11,24 @@ from pydantic import BaseModel, Field
 from loguru import logger
 
 from core.tools import execute_tool_call
+from core.decisions import extract_participants
+from protocol_generator import extract_protocol_metadata
 
 
 # ============================================================================
 # 1. State & Memory Separation Models
 # ============================================================================
+
+def _iso_date(raw: Optional[str]) -> Optional[str]:
+    """Converts a ГОСТ date requisite (dd.mm.yyyy) to ISO, or returns None."""
+    if not raw:
+        return None
+    for fmt in ("%d.%m.%Y", "%Y-%m-%d", "%d.%m.%y"):
+        try:
+            return datetime.strptime(str(raw).strip(), fmt).date().isoformat()
+        except (ValueError, TypeError):
+            continue
+    return None
 
 class SessionContext(BaseModel):
     """Сессионная память: контекст диалога и метаданные обращения."""
@@ -55,7 +68,20 @@ class MeetingState(BaseModel):
     should_send_email: bool = True
     email_approved: bool = False
     email_sent: bool = False
-    
+
+    # Decision registry (реестр решений)
+    meeting_date: Optional[str] = None
+    title: Optional[str] = None
+    organization: Optional[str] = None
+    participants: Optional[str] = None
+    prior_context: Optional[str] = None
+    prior_meetings: List[Dict[str, Any]] = Field(default_factory=list)
+    execution_section: Optional[str] = None
+    decisions: List[Dict[str, Any]] = Field(default_factory=list)
+    action_items: List[Dict[str, Any]] = Field(default_factory=list)
+    registry_saved: bool = False
+    registry_error: Optional[str] = None
+
     updated_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
     def to_persistence_dict(self) -> Dict[str, Any]:
@@ -72,6 +98,16 @@ class MeetingState(BaseModel):
             "recipient_email": self.recipient_email,
             "email_approved": self.email_approved,
             "email_sent": self.email_sent,
+            # Decision registry
+            "meeting_date": self.meeting_date,
+            "title": self.title,
+            "organization": self.organization,
+            "participants": self.participants,
+            "decisions": self.decisions,
+            "action_items": self.action_items,
+            "prior_meetings": self.prior_meetings,
+            "registry_saved": self.registry_saved,
+            "registry_error": self.registry_error,
         }
 
 
@@ -174,6 +210,40 @@ class ADKAgentRunner:
                             current_transcript = state.refined_transcription
 
                         # ----------------------------------------------------
+                        # Шаг 3.5: Память прошлых совещаний (Tool: retrieve_prior_context)
+                        # ----------------------------------------------------
+                        generation_context = context
+                        try:
+                            update_state("retrieving", "Поиск related решений в реестре...")
+                            prior_res = await execute_tool_call(
+                                "retrieve_prior_context",
+                                {
+                                    "transcription": current_transcript,
+                                    "context": context,
+                                    "file_id": file_id,
+                                },
+                                session_id=session.session_id,
+                                state=state,
+                                trace=trace,
+                            )
+                            prior_data = prior_res["data"]
+                            if prior_data.get("has_context"):
+                                state.prior_context = prior_data.get("block") or None
+                                state.prior_meetings = prior_data.get("related_meetings") or []
+                                state.execution_section = prior_data.get("execution_section") or None
+                                generation_context = (
+                                    f"{context}\n\n{state.prior_context}" if context else state.prior_context
+                                )
+                                logger.info(
+                                    f"[memory] Injected {len(state.prior_meetings)} related meetings "
+                                    f"({prior_data.get('items', 0)} action items) into the prompt"
+                                )
+                            else:
+                                logger.info("[memory] no related meetings found for this discussion")
+                        except Exception as mem_exc:
+                            logger.warning(f"[memory] Retrieval failed, continuing without prior context: {mem_exc}")
+
+                        # ----------------------------------------------------
                         # Шаг 4: Генерация протокола (Tool: generate_protocol)
                         # ----------------------------------------------------
                         update_state("generating", "Формирование протокола совещания...")
@@ -181,7 +251,7 @@ class ADKAgentRunner:
                             "generate_protocol",
                             {
                                 "transcription": current_transcript,
-                                "context": context,
+                                "context": generation_context,
                                 "file_id": file_id
                             },
                             session_id=session.session_id,
@@ -212,20 +282,95 @@ class ADKAgentRunner:
                         state.verification_report = audit_data.get("verification_report", "")
                         state.scores = audit_data.get("scores", {})
 
+                        # ----------------------------------------------------
+                        # Шаг 5.5: Структурирование решений (Tool: extract_decisions)
+                        # ----------------------------------------------------
+                        update_state("extracting", "Извлечение решений и поручений...")
+                        try:
+                            extract_res = await execute_tool_call(
+                                "extract_decisions",
+                                {
+                                    "transcription": current_transcript,
+                                    "protocol": state.protocol_markdown or "",
+                                    "meeting_date": state.meeting_date,
+                                },
+                                session_id=session.session_id,
+                                state=state,
+                                ai_provider=self.ai_provider,
+                                trace=trace
+                            )
+                            extract_data = extract_res["data"]
+                            state.decisions = extract_data.get("decisions") or []
+                            state.action_items = extract_data.get("action_items") or []
+                            logger.info(
+                                f"[registry] Extracted {len(state.decisions)} decisions and "
+                                f"{len(state.action_items)} action items "
+                                f"(method={extract_data.get('method')})"
+                            )
+                        except Exception as extract_exc:
+                            # The protocol itself is the primary artifact: never lose
+                            # it because structured extraction failed.
+                            state.registry_error = f"extraction failed: {extract_exc}"
+                            logger.exception(f"[registry] Structured extraction failed: {extract_exc}")
+
+                        # ----------------------------------------------------
+                        # Шаг 5.6: Раздел «Ход исполнения» (детерминированно, из реестра)
+                        # ----------------------------------------------------
+                        if state.execution_section:
+                            base_protocol = (state.protocol_markdown or "").rstrip()
+                            state.protocol_markdown = f"{base_protocol}\n\n{state.execution_section.strip()}\n"
+                            logger.info("[memory] Appended execution-control section to the protocol")
+
                 # Освобождение GPU
 
                 # ----------------------------------------------------
-                # Шаг 6: Генерация DOCX файла (Tool: generate_docx)
+                # Шаг 6: Метаданные совещания и DOCX (Tool: generate_docx)
                 # ----------------------------------------------------
+                self._refresh_meeting_metadata(state)
                 update_state("generating", "Создание официального DOCX документа...")
                 docx_res = await execute_tool_call(
                     "generate_docx",
-                    {"protocol_text": state.protocol_markdown or ""},
+                    {
+                        "protocol_text": state.protocol_markdown or "",
+                        "metadata": {"file_id": file_id},
+                    },
                     session_id=session.session_id,
                     state=state,
                     trace=trace
                 )
                 state.docx_path = docx_res["data"]["docx_path"]
+
+                # ----------------------------------------------------
+                # Шаг 6.5: Сохранение в реестр решений (Tool: save_meeting_registry)
+                # ----------------------------------------------------
+                if state.decisions or state.action_items:
+                    update_state("saving_registry", "Сохранение решений и поручений в реестр...")
+                    try:
+                        save_res = await execute_tool_call(
+                            "save_meeting_registry",
+                            {
+                                "file_id": file_id,
+                                "meeting_date": state.meeting_date,
+                                "title": state.title or state.filename,
+                                "organization": state.organization or "",
+                                "topic": state.title or "",
+                                "participants": state.participants or "",
+                                "decisions": state.decisions,
+                                "action_items": state.action_items,
+                                "docx_path": state.docx_path,
+                                "provider": getattr(self.ai_provider, "name", "") or "",
+                            },
+                            session_id=session.session_id,
+                            state=state,
+                            trace=trace
+                        )
+                        state.registry_saved = True
+                        logger.info(f"[registry] {save_res['data']}")
+                    except Exception as save_exc:
+                        state.registry_error = f"registry save failed: {save_exc}"
+                        logger.exception(f"[registry] Failed to persist meeting {file_id}: {save_exc}")
+                else:
+                    logger.info("[registry] No decisions extracted; registry untouched")
 
                 # ----------------------------------------------------
                 # Шаг 7: Отправка Email (Tool: send_email + Approval Gate)
@@ -272,6 +417,28 @@ class ADKAgentRunner:
                 logger.exception(f"Critical error in ADKAgentRunner for {file_id}: {e}")
                 update_state("error", str(e))
                 raise e
+
+    @staticmethod
+    def _refresh_meeting_metadata(state: MeetingState) -> None:
+        """
+        Fills meeting metadata (date/title/organization/participants) from the
+        generated protocol so the registry row matches the DOCX requisites.
+        """
+        try:
+            protocol = state.protocol_markdown or ""
+            meta = extract_protocol_metadata(protocol)
+            if not state.title:
+                state.title = (meta.get("title") or "").strip() or None
+            if not state.organization:
+                state.organization = (meta.get("organization") or "").strip() or None
+            if not state.participants:
+                state.participants = extract_participants(protocol) or None
+            if not state.meeting_date:
+                state.meeting_date = _iso_date(meta.get("date")) or datetime.now().date().isoformat()
+        except Exception as meta_exc:
+            logger.warning(f"[registry] Could not derive meeting metadata: {meta_exc}")
+            if not state.meeting_date:
+                state.meeting_date = datetime.now().date().isoformat()
 
     async def approve_and_dispatch_email(
         self, 

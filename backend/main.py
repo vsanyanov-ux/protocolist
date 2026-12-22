@@ -38,6 +38,8 @@ from exceptions import HardwareError, ProviderQuotaError, ProviderNetworkError
 # ADK Core Architecture Imports
 from core.tools import get_agent_tool_declarations, TOOLS_REGISTRY
 from core.adk_runtime import SessionContext, MeetingState, ADKAgentRunner
+from core.decision_store import get_decision_store
+from api_registry import router as registry_router
 
 load_dotenv()
 
@@ -176,6 +178,9 @@ app = FastAPI(
     version=app_version,
     lifespan=lifespan
 )
+
+# Decision registry API (Sprint 3): /decisions, /action-items, /digest, exports
+app.include_router(registry_router)
 
 # --- Security: File size limit middleware (500 MB) ---
 MAX_UPLOAD_SIZE_BYTES = 500 * 1024 * 1024  # 500 MB
@@ -385,7 +390,10 @@ class StatusManager:
         """Marks all tasks that were in progress as 'error' after a server restart."""
         try:
             with sqlite3.connect(self.db_path) as conn:
-                active_statuses = "('starting', 'uploading', 'transcribing', 'generating', 'verifying', 'emailing')"
+                active_statuses = (
+                    "('starting', 'uploading', 'transcribing', 'retrieving', 'generating', "
+                    "'extracting', 'verifying', 'saving_registry', 'emailing')"
+                )
                 cursor = conn.execute(f"SELECT file_id, data FROM tasks WHERE json_extract(data, '$.status') IN {active_statuses}")
                 zombies = cursor.fetchall()
                 for file_id, data_json in zombies:

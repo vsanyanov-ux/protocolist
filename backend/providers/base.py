@@ -64,6 +64,23 @@ class BaseAIProvider(ABC):
         """
         pass
 
+    async def extract_structured(
+        self,
+        transcription: str,
+        protocol: str,
+        context: Optional[str] = None,
+        trace: Any = None,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Optional structured extraction of decisions and action items.
+
+        Providers that can return a JSON payload (``{"decisions": [...],
+        "action_items": [...]}``) should override this. The default returns
+        ``None``, in which case the pipeline falls back to the deterministic
+        markdown parser, so the decision registry works without any LLM.
+        """
+        return None
+
     async def cleanup(self):
         """
         Optional method to free resources (VRAM/RAM) after a task or queue completion.

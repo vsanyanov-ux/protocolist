@@ -1,0 +1,7 @@
+{
+  "name": "meeting_extract_structured_user",
+  "prompt": "ПРОТОКОЛ:\n{{protocol}}\n\nСТЕНОГРАММА:\n{{transcription}}\n\nВерни только JSON.",
+  "version": 1,
+  "config": {},
+  "synced_at": 1797996000.0
+}

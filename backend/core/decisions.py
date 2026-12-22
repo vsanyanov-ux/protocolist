@@ -527,6 +527,42 @@ def _lines_to_decisions(lines: List[str], transcription: str) -> List[DecisionDr
     return decisions
 
 
+_DECISION_MARKERS = re.compile(
+    r"\b(согласован\w*|утвержд\w*|принят[оы]|решил\w*|постановил\w*|одобрен\w*|"
+    r"выделя\w*|выделить|назнач\w*|перенос\w*)\b",
+    re.IGNORECASE,
+)
+
+
+def _decision_sentences(lines: List[str], transcription: str) -> List[DecisionDraft]:
+    """
+    Extracts decision-like sentences from the discussion sections.
+
+    Only sentences containing an explicit decision verb ("согласовано",
+    "утвердили", "решили"...) are kept, which keeps precision high: a protocol
+    cannot invent a decision out of a neutral discussion line.
+    """
+    decisions: List[DecisionDraft] = []
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("|") or stripped.startswith("#"):
+            continue
+        for sentence in re.split(r"(?<=[.!?…])\s+", stripped):
+            sentence = _clean_cell(sentence)
+            if len(sentence) < 20 or not _DECISION_MARKERS.search(sentence):
+                continue
+            quote, grounded = find_evidence(transcription, sentence)
+            decisions.append(DecisionDraft(
+                text=sentence, evidence_quote=quote, grounded=grounded, source="marker",
+            ))
+    return decisions
+
+
+def _is_discussion_heading(heading: str) -> bool:
+    h = heading.lower().replace("ё", "е")
+    return any(key in h for key in ("обсужден", "итог", "решен", "ход"))
+
+
 def extract_from_protocol(
     protocol_text: str,
     transcription: str = "",
@@ -557,6 +593,23 @@ def extract_from_protocol(
 
         if _is_decision_heading(heading) or not heading:
             artifact.decisions.extend(_lines_to_decisions(lines, transcription))
+        elif _is_discussion_heading(heading):
+            artifact.decisions.extend(_decision_sentences(lines, transcription))
+
+    # Combined "РЕШЕНИЯ И ПОРУЧЕНИЯ" protocols (the format our own prompt
+    # enforces) have no separate decision list: the task table *is* the decision
+    # set. Derive them so the decisions registry is never silently empty.
+    if not artifact.decisions and artifact.action_items:
+        artifact.decisions = [
+            DecisionDraft(
+                text=item.task,
+                evidence_quote=item.evidence_quote,
+                grounded=item.grounded,
+                source="derived",
+            )
+            for item in artifact.action_items
+        ]
+        artifact.warnings.append("Решения выведены из таблицы поручений (combined-раздел)")
 
     if not artifact.action_items:
         artifact.warnings.append("Поручения не найдены в таблице протокола")
@@ -567,7 +620,45 @@ def extract_from_protocol(
 
 
 # ============================================================================
-# 6. LLM JSON adapter
+# 6. Meeting metadata helpers
+# ============================================================================
+
+def extract_participants(protocol_text: str, limit: int = 30) -> str:
+    """
+    Extracts the participant list from a protocol ("## УЧАСТНИКИ" section or a
+    "Участники: ..." line). Returns a comma-separated string.
+    """
+    if not protocol_text:
+        return ""
+
+    names: List[str] = []
+    for heading, lines in split_sections(protocol_text):
+        is_participants = "участник" in heading.lower()
+        for line in lines:
+            stripped = re.sub(r"^[-*•\d.)\s]+", "", line.strip())
+            if not stripped:
+                continue
+            labeled = re.match(r"^(?:участники|состав)\s*[:\-–]\s*(.+)$", stripped, re.IGNORECASE)
+            if labeled:
+                for part in re.split(r"[,;\n]", labeled.group(1)):
+                    if part.strip():
+                        names.append(_clean_cell(part))
+            elif is_participants and ":" in stripped:
+                # "Иванов И.И. — генеральный директор"
+                names.append(_clean_cell(stripped.split("—")[0].split(":")[0]))
+            elif is_participants and re.match(r"^[А-ЯЁ][а-яё]+\s+[А-ЯЁ]", stripped):
+                names.append(_clean_cell(stripped.split("—")[0].split(",")[0]))
+
+    seen: List[str] = []
+    for name in names:
+        name = name.strip(" .;-")
+        if 2 < len(name) < 80 and name.lower() not in {n.lower() for n in seen}:
+            seen.append(name)
+    return ", ".join(seen[:limit])
+
+
+# ============================================================================
+# 7. LLM JSON adapter
 # ============================================================================
 
 def extract_json_block(text: str) -> Optional[Dict[str, Any]]:

@@ -121,6 +121,16 @@ def _extract_gost_metadata(content: str, metadata: Optional[Dict[str, Any]] = No
     return meta
 
 
+def extract_protocol_metadata(content: str, metadata: Optional[Dict[str, Any]] = None) -> Dict[str, str]:
+    """
+    Public accessor for ГОСТ requisites detection.
+
+    Used by the decision registry to link a meeting to its organization/title,
+    so the registry keeps the same metadata as the DOCX document.
+    """
+    return _extract_gost_metadata(content, metadata=metadata)
+
+
 def _configure_gost_page_and_styles(doc: Document) -> None:
     """Configure A4 margins, ГОСТ Р 7.0.97-2016 top-center page numbers, and 14 pt Times New Roman."""
     section = doc.sections[0]
@@ -407,7 +417,13 @@ def generate_docx(content: str, metadata: Optional[Dict[str, Any]] = None) -> st
     if not os.path.exists(temp_dir):
         os.makedirs(temp_dir)
 
-    filename = f"Protocol_Enterprise_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.docx"
+    # Prefer the pipeline file_id: concurrent runs would otherwise collide on
+    # the same second-resolution timestamp.
+    file_id = str((metadata or {}).get("file_id") or "").strip()
+    if file_id and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", file_id):
+        filename = f"Protocol_{file_id}.docx"
+    else:
+        filename = f"Protocol_Enterprise_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.docx"
     filepath = os.path.join(temp_dir, filename)
     doc.save(filepath)
 

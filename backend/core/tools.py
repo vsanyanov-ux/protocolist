@@ -12,6 +12,17 @@ from loguru import logger
 from normalizer import normalize_file
 from protocol_generator import generate_docx
 from email_client import send_email
+from core.decisions import (
+    ActionItemDraft,
+    DecisionDraft,
+    StructuredArtifact,
+    artifact_from_llm_payload,
+    artifact_stats,
+    extract_from_protocol,
+    merge_artifacts,
+)
+from core.decision_store import get_decision_store
+from core.memory import MeetingMemory
 
 
 # ============================================================================
@@ -57,6 +68,32 @@ class SendEmailInput(BaseModel):
     body: str = Field(..., description="Текст сопроводительного сообщения")
     attachment_path: str = Field(..., description="Путь к прикрепляемому DOCX-файлу")
     confirmed: bool = Field(False, description="Флаг явного подтверждения отправки оператором (Approval Gate)")
+
+
+class ExtractDecisionsInput(BaseModel):
+    transcription: str = Field(..., description="Стенограмма совещания для подтверждения пунктов")
+    protocol: Optional[str] = Field("", description="Markdown-протокол, из которого извлекаются решения")
+    meeting_date: Optional[str] = Field(None, description="Дата совещания (ISO) для привязки сроков")
+
+
+class SaveRegistryInput(BaseModel):
+    file_id: str = Field(..., description="Идентификатор совещания (file_id) — первичный ключ реестра")
+    meeting_date: Optional[str] = Field(None, description="Дата совещания (ISO)")
+    title: str = Field("", description="Тема совещания")
+    organization: str = Field("", description="Организация")
+    topic: str = Field("", description="Краткая тема для поиска по реестру")
+    participants: str = Field("", description="Участники через запятую")
+    decisions: List[Dict[str, Any]] = Field(default_factory=list, description="Решения из extract_decisions")
+    action_items: List[Dict[str, Any]] = Field(default_factory=list, description="Поручения из extract_decisions")
+    protocol_path: Optional[str] = Field(None, description="Путь к markdown-протоколу на диске")
+    docx_path: Optional[str] = Field(None, description="Путь к сформированному DOCX")
+    provider: str = Field("", description="AI-провайдер, которым обработано совещание")
+
+
+class RetrievePriorContextInput(BaseModel):
+    transcription: str = Field(..., description="Стенограмма текущего совещания (или её начало)")
+    context: Optional[str] = Field(None, description="Контекст: участники, тема, термины")
+    file_id: Optional[str] = Field(None, description="Идентификатор текущего совещания (исключается из выборки)")
 
 
 # ============================================================================
@@ -151,6 +188,104 @@ async def tool_send_email(params: SendEmailInput, **kwargs) -> Dict[str, Any]:
     return {"sent": bool(success), "recipient": params.recipient}
 
 
+async def tool_extract_decisions(params: ExtractDecisionsInput, ai_provider: Any = None, trace: Any = None, **kwargs) -> Dict[str, Any]:
+    """
+    Извлекает структурированные решения и поручения из протокола.
+
+    Использует LLM-путь провайдера (``extract_structured``), если он доступен,
+    и всегда дополняет его детерминированным парсером markdown-таблиц. Каждый
+    пункт повторно проверяется на подтверждение стенограммой локально, поэтому
+    LLM не может протащить в реестр неподтверждённое поручение.
+    """
+    meeting_date = params.meeting_date
+    fallback = extract_from_protocol(params.protocol or "", params.transcription or "", meeting_date)
+
+    llm_artifact: Optional[StructuredArtifact] = None
+    llm_error = None
+    if ai_provider is not None and hasattr(ai_provider, "extract_structured"):
+        try:
+            payload = await ai_provider.extract_structured(
+                transcription=params.transcription or "",
+                protocol=params.protocol or "",
+                trace=trace,
+            )
+            llm_artifact = artifact_from_llm_payload(payload, params.transcription or "", meeting_date)
+        except Exception as exc:  # LLM extraction is best-effort, parser is guaranteed
+            llm_error = str(exc)
+            logger.warning(f"LLM structured extraction failed, using deterministic parser: {exc}")
+
+    if llm_artifact and not llm_artifact.is_empty():
+        artifact = merge_artifacts(llm_artifact, fallback)
+    elif llm_artifact:
+        artifact = llm_artifact
+    else:
+        artifact = fallback
+
+    if llm_error:
+        artifact.warnings.append(f"LLM extraction error: {llm_error}")
+
+    return {
+        "decisions": [d.model_dump() for d in artifact.decisions],
+        "action_items": [i.model_dump() for i in artifact.action_items],
+        "method": artifact.method,
+        "warnings": artifact.warnings,
+        "stats": artifact_stats(artifact),
+    }
+
+
+async def tool_save_registry(params: SaveRegistryInput, trace: Any = None, **kwargs) -> Dict[str, Any]:
+    """
+    Сохраняет решения и поручения совещания в реестр (SQLite).
+
+    Новые поручения попадают в реестр со статусом ``proposed`` — оператор
+    подтверждает их через ``POST /action-items/confirm``, только после этого они
+    учитываются в контрольном дайджесте (human-in-the-loop).
+    """
+    artifact = StructuredArtifact(
+        method="registry",
+        decisions=[DecisionDraft(**d) for d in params.decisions if d.get("text")],
+        action_items=[ActionItemDraft(**i) for i in params.action_items if i.get("task")],
+    )
+    store = get_decision_store()
+    counts = await asyncio.to_thread(
+        store.save_artifact,
+        params.file_id,
+        artifact,
+        params.title,
+        params.meeting_date,
+        params.organization,
+        params.topic,
+        params.participants,
+        params.protocol_path,
+        params.docx_path,
+        params.provider,
+    )
+    return {
+        **counts,
+        "stats": store.stats(),
+        "confirm_endpoint": "/action-items/confirm",
+    }
+
+
+async def tool_retrieve_prior_context(params: RetrievePriorContextInput, trace: Any = None, **kwargs) -> Dict[str, Any]:
+    """Достаёт из реестра контекст прошлых совещаний для преемственности протокола."""
+    memory = MeetingMemory(get_decision_store())
+    prior = await asyncio.to_thread(
+        memory.build_prior_context,
+        params.transcription or "",
+        params.context or "",
+        params.file_id,
+    )
+    return {
+        "block": prior.block,
+        "related_meetings": memory.build_meeting_memory_summary(prior),
+        "execution_section": memory.build_execution_section(prior),
+        "items": len(prior.items),
+        "decisions": len(prior.decisions),
+        "has_context": prior.has_items,
+    }
+
+
 # ============================================================================
 # 3. Centralized Tools Registry
 # ============================================================================
@@ -204,6 +339,27 @@ TOOLS_REGISTRY: Dict[str, Dict[str, Any]] = {
         "schema": SendEmailInput,
         "handler": tool_send_email,
         "is_irreversible": True,
+    },
+    "retrieve_prior_context": {
+        "name": "retrieve_prior_context",
+        "description": "Поиск решений и поручений прошлых совещаний в реестре (память компании)",
+        "schema": RetrievePriorContextInput,
+        "handler": tool_retrieve_prior_context,
+        "is_irreversible": False,
+    },
+    "extract_decisions": {
+        "name": "extract_decisions",
+        "description": "Извлечение структурированных решений и поручений из протокола со сверкой по стенограмме",
+        "schema": ExtractDecisionsInput,
+        "handler": tool_extract_decisions,
+        "is_irreversible": False,
+    },
+    "save_meeting_registry": {
+        "name": "save_meeting_registry",
+        "description": "Сохранение решений и поручений совещания в реестр (статус proposed до подтверждения оператором)",
+        "schema": SaveRegistryInput,
+        "handler": tool_save_registry,
+        "is_irreversible": False,
     },
 }
 

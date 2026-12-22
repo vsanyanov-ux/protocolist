@@ -445,6 +445,79 @@ class YandexProvider(BaseAIProvider):
             
         return result
 
+    async def extract_structured(
+        self,
+        transcription: str,
+        protocol: str,
+        context: Optional[str] = None,
+        trace: Any = None,
+    ) -> Optional[Dict[str, Any]]:
+        """LLM extraction of decisions/action items as JSON (registry pipeline)."""
+        from core.decisions import extract_json_block
+
+        transcription = transcription or ""
+        protocol = protocol or ""
+        if not protocol and not transcription:
+            return None
+
+        headers = {"Authorization": f"Api-Key {self.api_key}", "Content-Type": "application/json"}
+        fallback_system = (
+            "Ты — аналитик корпоративных совещаний. Верни СТРОГО JSON вида "
+            '{"decisions":[{"text":"...","evidence_quote":"..."}],'
+            '"action_items":[{"task":"...","assignee":"...","deadline":"...","evidence_quote":"..."}]}. '
+            "Только факты из стенограммы, без домыслов. Если срок не озвучен — 'Не указан'."
+        )
+        system_text = get_prompt("meeting_extract_structured", fallback=fallback_system)
+
+        user_prompt = get_prompt(
+            "meeting_extract_structured_user",
+            fallback="ПРОТОКОЛ:\n{{protocol}}\n\nСТЕНОГРАММА:\n{{transcription}}\n\nВерни только JSON.",
+        )
+        user_text = (
+            user_prompt.replace("{{protocol}}", protocol[:12000])
+            .replace("{{transcription}}", transcription[:12000])
+        )
+
+        messages = [
+            {"role": "system", "text": system_text},
+            {"role": "user", "text": user_text},
+        ]
+        prompt = {
+            "modelUri": f"gpt://{self.folder_id}/{self.gpt_model}",
+            "completionOptions": {"stream": False, "temperature": 0.0, "maxTokens": "2000"},
+            "messages": messages,
+        }
+
+        t_start = time.time()
+        for attempt in range(2):
+            try:
+                response = await asyncio.to_thread(requests.post, self.gpt_url, headers=headers, json=prompt, timeout=120)
+                if response.status_code == 200:
+                    data = response.json()
+                    text = data["result"]["alternatives"][0]["message"]["text"]
+                    if trace:
+                        usage = data["result"].get("usage", {})
+                        trace.log_generation(
+                            messages, text, self.gpt_model,
+                            int((time.time() - t_start) * 1000),
+                            int(usage.get("inputTextTokens", 0)),
+                            int(usage.get("completionTokens", 0)),
+                            "Structured Decision Extraction",
+                        )
+                    return extract_json_block(text)
+                if response.status_code in [429, 500, 502, 503, 504] and attempt == 0:
+                    await asyncio.sleep(2)
+                    continue
+                logger.error(f"Yandex extraction error: {response.status_code} - {response.text[:300]}")
+                break
+            except Exception as exc:
+                logger.warning(f"Yandex extraction attempt {attempt + 1} failed: {exc}")
+                if attempt == 0:
+                    await asyncio.sleep(2)
+                    continue
+                break
+        return None
+
     async def verify_protocol(self, transcription: str, protocol: str, trace: Any = None, context: Optional[str] = None) -> Dict[str, Any]:
         transcription = transcription or ""
         protocol = protocol or ""
