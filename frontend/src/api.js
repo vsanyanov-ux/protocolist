@@ -70,5 +70,93 @@ export const getHealth = async () => {
   return response.data;
 };
 
+// ── Registry API ──────────────────────────────────────────────────────────
+
+export const getRegistryStats = async () => {
+  const response = await api.get('/registry/stats');
+  return response.data;
+};
+
+export const listMeetings = async (limit = 50, offset = 0) => {
+  const response = await api.get(`/meetings?limit=${limit}&offset=${offset}`);
+  return response.data;
+};
+
+export const getMeeting = async (fileId) => {
+  const response = await api.get(`/meetings/${fileId}`);
+  return response.data;
+};
+
+export const listDecisions = async (params = {}) => {
+  const qs = new URLSearchParams();
+  if (params.meeting_id) qs.set('meeting_id', params.meeting_id);
+  if (params.q) qs.set('q', params.q);
+  if (params.limit) qs.set('limit', params.limit);
+  if (params.offset) qs.set('offset', params.offset);
+  const response = await api.get(`/decisions?${qs.toString()}`);
+  return response.data;
+};
+
+export const listActionItems = async (params = {}) => {
+  const qs = new URLSearchParams();
+  if (params.status) qs.set('status', params.status);
+  if (params.assignee) qs.set('assignee', params.assignee);
+  if (params.overdue !== undefined) qs.set('overdue', params.overdue ? 'true' : 'false');
+  if (params.meeting_id) qs.set('meeting_id', params.meeting_id);
+  if (params.include_proposed !== undefined) qs.set('include_proposed', params.include_proposed ? 'true' : 'false');
+  if (params.limit) qs.set('limit', params.limit);
+  if (params.offset) qs.set('offset', params.offset);
+  const response = await api.get(`/action-items?${qs.toString()}`);
+  return response.data;
+};
+
+export const getActionItem = async (itemId) => {
+  const response = await api.get(`/action-items/${itemId}`);
+  return response.data;
+};
+
+export const confirmActionItems = async (itemIds) => {
+  const response = await api.post('/action-items/confirm', { item_ids: itemIds });
+  return response.data;
+};
+
+export const updateActionItemStatus = async (itemId, status, note = '', deadlineDate = null) => {
+  const payload = { status, note };
+  if (deadlineDate) payload.deadline_date = deadlineDate;
+  const response = await api.post(`/action-items/${itemId}/status`, payload);
+  return response.data;
+};
+
+export const createManualActionItem = async (meetingId, task, assignee = '', deadline = '') => {
+  const response = await api.post('/action-items', { meeting_id: meetingId, task, assignee, deadline });
+  return response.data;
+};
+
+export const deleteActionItem = async (itemId) => {
+  const response = await api.delete(`/action-items/${itemId}`);
+  return response.data;
+};
+
+export const getDigest = async (dueSoonDays = 7) => {
+  const response = await api.get(`/digest?due_soon_days=${dueSoonDays}`);
+  return response.data;
+};
+
+export const searchMemory = async (q, limit = 20) => {
+  const response = await api.get(`/memory/search?q=${encodeURIComponent(q)}&limit=${limit}`);
+  return response.data;
+};
+
+export const getRelatedMeetings = async (fileId, limit = 5) => {
+  const response = await api.get(`/memory/related?file_id=${encodeURIComponent(fileId)}&limit=${limit}`);
+  return response.data;
+};
+
+export const getExportUrl = (format = 'xlsx') => {
+  const pwd = localStorage.getItem('protocolist_password');
+  const base = API_BASE_URL || '/api';
+  return `${base}/registry/export.xlsx?format=${format}${pwd ? `&password=${encodeURIComponent(pwd)}` : ''}`;
+};
+
 export default api;
 

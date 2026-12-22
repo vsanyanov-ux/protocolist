@@ -33,6 +33,7 @@ import protocolLogo from './assets/protocolist-logo.png';
 import yandexLogo from './assets/yandex-logo.png';
 import qwenLogo from './assets/qwen-logo.png';
 import { uploadMeeting, getProcessingStatus, getSystemInfo, getHistory, getHealth, API_BASE_URL } from './api';
+import RegistryPanel from './RegistryPanel';
 
 
 const PROVIDER_NAMES = {
@@ -264,22 +265,6 @@ const App = () => {
     }
   };
 
-  const getProgress = () => {
-    if (!status || !status.status) return 0;
-    
-    switch(status.status) {
-      case 'starting': return 5;
-      case 'transcribing': return 40;
-      case 'summarizing': return 75;
-      case 'verifying': return 90;
-      case 'sending': return 95;
-      case 'completed': return 100;
-      case 'failed': return 0;
-      case 'error': return 0;
-      default: return status.status ? 50 : 0;
-    }
-  };
-
   const reset = () => {
     setFile(null);
     setFileId(null);
@@ -386,7 +371,7 @@ const App = () => {
   return (
     <>
       <div className="bg-mesh"></div>
-      <div className="container">
+      <div className={`container${view === 'registry' ? ' container-wide' : ''}`}>
         <motion.div 
           initial={{ opacity: 0, y: 20 }}
           animate={{ opacity: 1, y: 0 }}
@@ -396,6 +381,29 @@ const App = () => {
         >
             <div style={{ position: 'absolute', top: '1.5rem', right: '1.5rem', display: 'flex', gap: '0.75rem' }}>
               {view === 'main' && (
+                <>
+                <button 
+                  onClick={() => setView('registry')}
+                  style={{ 
+                    background: 'rgba(16, 185, 129, 0.1)', 
+                    border: '1px solid rgba(16, 185, 129, 0.2)', 
+                    color: '#10b981',
+                    padding: '0.5rem 1rem',
+                    borderRadius: '8px',
+                    cursor: 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '0.5rem',
+                    fontSize: '0.8rem',
+                    transition: 'all 0.2s',
+                    fontWeight: 600
+                  }}
+                  className="hover-bg-glass"
+                  title="Реестр решений и поручений"
+                >
+                  <Database size={16} />
+                  <span>Реестр</span>
+                </button>
                 <button 
                   onClick={handleSwitchToArchive}
                   style={{ 
@@ -417,6 +425,7 @@ const App = () => {
                   <History size={16} />
                   <span>История</span>
                 </button>
+                </>
               )}
               <button 
                 onClick={handleLogout}
@@ -441,6 +450,7 @@ const App = () => {
               </button>
             </div>
 
+          {view !== 'registry' && (
           <header style={{ textAlign: 'center', marginBottom: '3rem' }}>
 
             <motion.div 
@@ -500,9 +510,12 @@ const App = () => {
               </div>
             </div>
           </header>
+          )}
 
           <AnimatePresence mode="wait">
-            {view === 'archive' ? (
+            {view === 'registry' ? (
+              <RegistryPanel onBack={() => setView('main')} />
+            ) : view === 'archive' ? (
               <motion.div 
                 key="archive-view"
                 initial={{ opacity: 0, x: 20 }}
