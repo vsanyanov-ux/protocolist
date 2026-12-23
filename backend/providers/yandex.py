@@ -473,50 +473,70 @@ class YandexProvider(BaseAIProvider):
             "meeting_extract_structured_user",
             fallback="ПРОТОКОЛ:\n{{protocol}}\n\nСТЕНОГРАММА:\n{{transcription}}\n\nВерни только JSON.",
         )
-        user_text = (
-            user_prompt.replace("{{protocol}}", protocol[:12000])
-            .replace("{{transcription}}", transcription[:12000])
-        )
 
-        messages = [
-            {"role": "system", "text": system_text},
-            {"role": "user", "text": user_text},
-        ]
-        prompt = {
-            "modelUri": f"gpt://{self.folder_id}/{self.gpt_model}",
-            "completionOptions": {"stream": False, "temperature": 0.0, "maxTokens": "2000"},
-            "messages": messages,
-        }
+        proto_chunks = self._chunk_text(protocol, max_chars=12000) if protocol else [""]
+        trans_chunks = self._chunk_text(transcription, max_chars=12000) if transcription else [""]
+        total_chunks = max(len(proto_chunks), len(trans_chunks))
 
-        t_start = time.time()
-        for attempt in range(2):
-            try:
-                response = await asyncio.to_thread(requests.post, self.gpt_url, headers=headers, json=prompt, timeout=120)
-                if response.status_code == 200:
-                    data = response.json()
-                    text = data["result"]["alternatives"][0]["message"]["text"]
-                    if trace:
-                        usage = data["result"].get("usage", {})
-                        trace.log_generation(
-                            messages, text, self.gpt_model,
-                            int((time.time() - t_start) * 1000),
-                            int(usage.get("inputTextTokens", 0)),
-                            int(usage.get("completionTokens", 0)),
-                            "Structured Decision Extraction",
-                        )
-                    return extract_json_block(text)
-                if response.status_code in [429, 500, 502, 503, 504] and attempt == 0:
-                    await asyncio.sleep(2)
-                    continue
-                logger.error(f"Yandex extraction error: {response.status_code} - {response.text[:300]}")
-                break
-            except Exception as exc:
-                logger.warning(f"Yandex extraction attempt {attempt + 1} failed: {exc}")
-                if attempt == 0:
-                    await asyncio.sleep(2)
-                    continue
-                break
-        return None
+        merged_decisions: List[Any] = []
+        merged_items: List[Any] = []
+        any_parsed = False
+
+        for idx in range(total_chunks):
+            p_chunk = proto_chunks[idx] if idx < len(proto_chunks) else ""
+            t_chunk = trans_chunks[idx] if idx < len(trans_chunks) else ""
+            user_text = (
+                user_prompt.replace("{{protocol}}", p_chunk)
+                .replace("{{transcription}}", t_chunk)
+            )
+
+            messages = [
+                {"role": "system", "text": system_text},
+                {"role": "user", "text": user_text},
+            ]
+            prompt = {
+                "modelUri": f"gpt://{self.folder_id}/{self.gpt_model}",
+                "completionOptions": {"stream": False, "temperature": 0.0, "maxTokens": "2000"},
+                "messages": messages,
+            }
+
+            t_start = time.time()
+            for attempt in range(2):
+                try:
+                    response = await asyncio.to_thread(requests.post, self.gpt_url, headers=headers, json=prompt, timeout=120)
+                    if response.status_code == 200:
+                        data = response.json()
+                        text = data["result"]["alternatives"][0]["message"]["text"]
+                        if trace:
+                            usage = data["result"].get("usage", {})
+                            trace.log_generation(
+                                messages, text, self.gpt_model,
+                                int((time.time() - t_start) * 1000),
+                                int(usage.get("inputTextTokens", 0)),
+                                int(usage.get("completionTokens", 0)),
+                                f"Structured Decision Extraction ({idx + 1}/{total_chunks})",
+                            )
+                        parsed = extract_json_block(text)
+                        if isinstance(parsed, dict):
+                            any_parsed = True
+                            merged_decisions.extend(parsed.get("decisions") or [])
+                            merged_items.extend(parsed.get("action_items") or parsed.get("tasks") or [])
+                        break
+                    if response.status_code in [429, 500, 502, 503, 504] and attempt == 0:
+                        await asyncio.sleep(2)
+                        continue
+                    logger.error(f"Yandex extraction error: {response.status_code} - {response.text[:300]}")
+                    break
+                except Exception as exc:
+                    logger.warning(f"Yandex extraction attempt {attempt + 1} failed: {exc}")
+                    if attempt == 0:
+                        await asyncio.sleep(2)
+                        continue
+                    break
+
+        if not any_parsed:
+            return None
+        return {"decisions": merged_decisions, "action_items": merged_items}
 
     async def verify_protocol(self, transcription: str, protocol: str, trace: Any = None, context: Optional[str] = None) -> Dict[str, Any]:
         transcription = transcription or ""

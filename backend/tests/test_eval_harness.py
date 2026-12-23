@@ -134,14 +134,21 @@ class TestScoring:
                 {"assignee": "Петров", "task": "Подготовить спецификацию", "deadline": "25.10.2026"}
             ],
         }
-        prediction = {
+        wrong_year_prediction = {
             "action_items": [{
                 "task": "Подготовить спецификацию", "assignee": "Петров",
                 "deadline_raw": "25.10", "deadline_date": "2027-10-25", "grounded": True,
             }],
         }
-        result = evals.evaluate_case(case, prediction)
-        assert result["scores"]["deadline_accuracy"] == 100.0
+        assert evals.evaluate_case(case, wrong_year_prediction)["scores"]["deadline_accuracy"] == 0.0
+
+        exact_prediction = {
+            "action_items": [{
+                "task": "Подготовить спецификацию", "assignee": "Петров",
+                "deadline_raw": "25.10", "deadline_date": "2026-10-25", "grounded": True,
+            }],
+        }
+        assert evals.evaluate_case(case, exact_prediction)["scores"]["deadline_accuracy"] == 100.0
 
     def test_wrong_deadline_is_scored(self):
         case = {

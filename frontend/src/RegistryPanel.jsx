@@ -58,8 +58,10 @@ const RegistryPanel = ({ onBack }) => {
   const [digestLoading, setDigestLoading] = useState(true);
 
   // ── Action Items ──
+  const PAGE_SIZE = 100;
   const [items, setItems] = useState([]);
   const [itemsLoading, setItemsLoading] = useState(false);
+  const [itemsHasMore, setItemsHasMore] = useState(false);
   const [itemsFilter, setItemsFilter] = useState({ status: '', assignee: '', overdue: null });
 
   // ── Item Detail ──
@@ -78,6 +80,7 @@ const RegistryPanel = ({ onBack }) => {
   // ── Meetings ──
   const [meetings, setMeetings] = useState([]);
   const [meetingsLoading, setMeetingsLoading] = useState(false);
+  const [meetingsHasMore, setMeetingsHasMore] = useState(false);
   const [meetingDetail, setMeetingDetail] = useState(null);
   const [meetingDetailLoading, setMeetingDetailLoading] = useState(false);
 
@@ -110,26 +113,38 @@ const RegistryPanel = ({ onBack }) => {
     }
   }, []);
 
-  const fetchItems = useCallback(async (filter = itemsFilter) => {
+  const fetchItems = useCallback(async (filter = itemsFilter, { append = false, offset = 0 } = {}) => {
     setItemsLoading(true);
     try {
-      const params = { limit: 100 };
+      const params = { limit: PAGE_SIZE, offset };
       if (filter.status) params.status = filter.status;
       if (filter.assignee) params.assignee = filter.assignee;
       if (filter.overdue !== null) params.overdue = filter.overdue;
       const result = await listActionItems(params);
-      setItems(result.action_items || []);
+      const fetched = result.action_items || [];
+      setItems(prev => (append ? [...prev, ...fetched] : fetched));
+      setItemsHasMore(
+        typeof result.total === 'number'
+          ? offset + fetched.length < result.total
+          : fetched.length >= PAGE_SIZE
+      );
     } catch (e) {
       console.error('Items fetch error:', e);
     }
     setItemsLoading(false);
   }, [itemsFilter]);
 
-  const fetchMeetings = useCallback(async () => {
+  const fetchMeetings = useCallback(async ({ append = false, offset = 0 } = {}) => {
     setMeetingsLoading(true);
     try {
-      const result = await listMeetings(100);
-      setMeetings(result.meetings || []);
+      const result = await listMeetings(PAGE_SIZE, offset);
+      const fetched = result.meetings || [];
+      setMeetings(prev => (append ? [...prev, ...fetched] : fetched));
+      setMeetingsHasMore(
+        typeof result.total === 'number'
+          ? offset + fetched.length < result.total
+          : fetched.length >= PAGE_SIZE
+      );
     } catch (e) {
       console.error('Meetings fetch error:', e);
     }
@@ -468,7 +483,7 @@ const RegistryPanel = ({ onBack }) => {
             <option value="not_overdue">Не просроченные</option>
           </select>
           <button className="primary-btn" style={{ fontSize: '0.8rem', padding: '0.4rem 0.75rem' }}
-            onClick={() => setShowManual(true)}>
+            onClick={() => { setShowManual(true); fetchMeetings(); }}>
             <Plus size={14} /> Добавить
           </button>
           {selectedIds.size > 0 && (
@@ -491,78 +506,12 @@ const RegistryPanel = ({ onBack }) => {
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
           {items.map(renderItemRow)}
-        </div>
-      )}
-
-      {/* Item Detail Modal */}
-      {detailItem && (
-        <div className="modal-overlay" onClick={() => setDetailItem(null)}>
-          <div className="modal-content glass-card" onClick={e => e.stopPropagation()} style={{ maxWidth: 600, width: '90%' }}>
-            {detailLoading ? (
-              <div className="loading-spinner"><Loader2 className="spin" size={24} /></div>
-            ) : (
-              <>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'start', marginBottom: '1rem' }}>
-                  <h4 style={{ margin: 0 }}>Поручение</h4>
-                  <button onClick={() => setDetailItem(null)} style={{ background: 'none', border: 'none', color: 'var(--text-muted)', cursor: 'pointer' }}>
-                    <X size={20} />
-                  </button>
-                </div>
-                <div style={{ marginBottom: '1rem' }}>
-                  <div style={{ fontSize: '1.1rem', fontWeight: 700, marginBottom: '0.5rem' }}>{detailItem.action_item?.task}</div>
-                  <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap', fontSize: '0.85rem', color: 'var(--text-muted)' }}>
-                    {detailItem.action_item?.assignee && <span><Users size={14} /> {detailItem.action_item.assignee}</span>}
-                    {detailItem.action_item?.deadline_date && <span><Calendar size={14} /> {detailItem.action_item.deadline_date}</span>}
-                    {renderStatusBadge(detailItem.action_item)}
-                    {detailItem.action_item?.grounded && <span style={{ color: '#22c55e' }}><CheckCircle2 size={14} /> Подтверждено</span>}
-                  </div>
-                </div>
-                {detailItem.action_item?.evidence_quote && (
-                  <div style={{ padding: '0.75rem', borderRadius: '6px', background: 'rgba(255,255,255,0.03)', marginBottom: '1rem', fontSize: '0.85rem', fontStyle: 'italic', color: 'var(--text-muted)' }}>
-                    «{detailItem.action_item.evidence_quote}»
-                  </div>
-                )}
-                {detailItem.action_item?.close_note && (
-                  <div style={{ marginBottom: '0.75rem', fontSize: '0.85rem' }}>
-                    <strong>Примечание:</strong> {detailItem.action_item.close_note}
-                  </div>
-                )}
-                {/* Events */}
-                {detailItem.events?.length > 0 && (
-                  <div>
-                    <h5 style={{ fontSize: '0.85rem', marginBottom: '0.5rem' }}>История изменений</h5>
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.8rem', color: 'var(--text-muted)' }}>
-                      {detailItem.events.map((ev, i) => (
-                        <div key={i}>{ev.event} · {ev.at?.slice(0, 16).replace('T', ' ')}</div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-                <div style={{ display: 'flex', gap: '0.5rem', marginTop: '1rem' }}>
-                  {detailItem.action_item?.status === 'proposed' && (
-                    <button className="primary-btn" onClick={() => { handleStatusUpdate(detailItem.action_item.id, 'open', ''); setDetailItem(null); }}>
-                      <CheckCircle2 size={14} /> Подтвердить
-                    </button>
-                  )}
-                  {detailItem.action_item?.status === 'open' && (
-                    <button className="primary-btn" onClick={() => { handleStatusUpdate(detailItem.action_item.id, 'done', ''); setDetailItem(null); }}>
-                      <CheckCircle2 size={14} /> Выполнено
-                    </button>
-                  )}
-                  {(detailItem.action_item?.status === 'proposed' || detailItem.action_item?.status === 'open') && (
-                    <button className="primary-btn" style={{ borderColor: '#6b7280', color: '#6b7280' }}
-                      onClick={() => { handleStatusUpdate(detailItem.action_item.id, 'cancelled', ''); setDetailItem(null); }}>
-                      Отменить
-                    </button>
-                  )}
-                  <button className="primary-btn" style={{ borderColor: '#ef4444', color: '#ef4444' }}
-                    onClick={() => { handleDelete(detailItem.action_item.id); setDetailItem(null); }}>
-                    <Trash2 size={14} /> Удалить
-                  </button>
-                </div>
-              </>
-            )}
-          </div>
+          {itemsHasMore && (
+            <button className="primary-btn" style={{ fontSize: '0.85rem', padding: '0.4rem 0.75rem', alignSelf: 'center', marginTop: '0.5rem' }}
+              onClick={() => fetchItems(itemsFilter, { append: true, offset: items.length })} disabled={itemsLoading}>
+              Загрузить ещё
+            </button>
+          )}
         </div>
       )}
 
@@ -578,9 +527,24 @@ const RegistryPanel = ({ onBack }) => {
               </button>
             </div>
             <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
-              <input placeholder="ID совещания" value={manualForm.meeting_id} required
+              <select value={manualForm.meeting_id} required
                 onChange={e => setManualForm(p => ({ ...p, meeting_id: e.target.value }))}
-                className="registry-input" style={inputStyle} />
+                className="registry-input" style={selectStyle}>
+                <option value="">
+                  {meetingsLoading ? 'Загрузка совещаний…' : 'Выберите совещание *'}
+                </option>
+                {meetings.map(m => (
+                  <option key={m.id} value={m.id}>
+                    {(m.title || m.id)}{m.meeting_date ? ` (${m.meeting_date})` : ''}
+                  </option>
+                ))}
+              </select>
+              {meetingsHasMore && (
+                <button type="button" className="primary-btn" style={{ fontSize: '0.78rem', padding: '0.3rem 0.6rem', alignSelf: 'flex-start' }}
+                  onClick={() => fetchMeetings({ append: true, offset: meetings.length })} disabled={meetingsLoading}>
+                  {meetingsLoading ? 'Загрузка…' : 'Загрузить ещё совещания'}
+                </button>
+              )}
               <textarea placeholder="Формулировка поручения *" value={manualForm.task} required rows={2}
                 onChange={e => setManualForm(p => ({ ...p, task: e.target.value }))}
                 className="registry-input" style={{ ...inputStyle, resize: 'vertical' }} />
@@ -672,10 +636,18 @@ const RegistryPanel = ({ onBack }) => {
               </div>
             </div>
           ))}
-          <button className="primary-btn" style={{ fontSize: '0.85rem', padding: '0.4rem 0.75rem', alignSelf: 'center', marginTop: '0.5rem' }}
-            onClick={fetchMeetings}>
-            <Loader2 size={14} /> Обновить
-          </button>
+          <div style={{ display: 'flex', gap: '0.5rem', alignSelf: 'center', marginTop: '0.5rem' }}>
+            {meetingsHasMore && (
+              <button className="primary-btn" style={{ fontSize: '0.85rem', padding: '0.4rem 0.75rem' }}
+                onClick={() => fetchMeetings({ append: true, offset: meetings.length })} disabled={meetingsLoading}>
+                Загрузить ещё
+              </button>
+            )}
+            <button className="primary-btn" style={{ fontSize: '0.85rem', padding: '0.4rem 0.75rem' }}
+              onClick={() => fetchMeetings()}>
+              <Loader2 size={14} /> Обновить
+            </button>
+          </div>
         </div>
       )}
     </div>
@@ -725,7 +697,7 @@ const RegistryPanel = ({ onBack }) => {
                   padding: '0.5rem 0.75rem', borderRadius: '6px',
                   background: 'rgba(255,255,255,0.03)', marginBottom: '0.3rem', fontSize: '0.85rem',
                   cursor: 'pointer'
-                }} onClick={() => { handleMeetingClick(m.id); setTab('meetings'); }}>
+                }} onClick={() => { handleMeetingClick(m.id); setTab('meetings'); fetchMeetings(); }}>
                   {m.title || m.id}
                   <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>{m.meeting_date}</div>
                 </div>
@@ -746,7 +718,7 @@ const RegistryPanel = ({ onBack }) => {
   // ── Main render ──
   const tabs = [
     { id: 'digest', label: 'Дайджест', icon: Target },
-    { id: 'items', label: 'Поручения', icon: ListTodo },
+    { id: 'items', label: 'Поручения', icon: ListTodo, onClick: () => fetchItems() },
     { id: 'meetings', label: 'Совещания', icon: Database, onClick: fetchMeetings },
     { id: 'search', label: 'Поиск', icon: Search },
   ];
@@ -801,6 +773,78 @@ const RegistryPanel = ({ onBack }) => {
       {tab === 'items' && renderActionItems()}
       {tab === 'meetings' && renderMeetings()}
       {tab === 'search' && renderSearch()}
+
+      {/* Item Detail Modal */}
+      {detailItem && (
+        <div className="modal-overlay" onClick={() => setDetailItem(null)}>
+          <div className="modal-content glass-card" onClick={e => e.stopPropagation()} style={{ maxWidth: 600, width: '90%' }}>
+            {detailLoading ? (
+              <div className="loading-spinner"><Loader2 className="spin" size={24} /></div>
+            ) : (
+              <>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'start', marginBottom: '1rem' }}>
+                  <h4 style={{ margin: 0 }}>Поручение</h4>
+                  <button onClick={() => setDetailItem(null)} style={{ background: 'none', border: 'none', color: 'var(--text-muted)', cursor: 'pointer' }}>
+                    <X size={20} />
+                  </button>
+                </div>
+                <div style={{ marginBottom: '1rem' }}>
+                  <div style={{ fontSize: '1.1rem', fontWeight: 700, marginBottom: '0.5rem' }}>{detailItem.action_item?.task}</div>
+                  <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap', fontSize: '0.85rem', color: 'var(--text-muted)' }}>
+                    {detailItem.action_item?.assignee && <span><Users size={14} /> {detailItem.action_item.assignee}</span>}
+                    {detailItem.action_item?.deadline_date && <span><Calendar size={14} /> {detailItem.action_item.deadline_date}</span>}
+                    {renderStatusBadge(detailItem.action_item)}
+                    {detailItem.action_item?.grounded && <span style={{ color: '#22c55e' }}><CheckCircle2 size={14} /> Подтверждено</span>}
+                  </div>
+                </div>
+                {detailItem.action_item?.evidence_quote && (
+                  <div style={{ padding: '0.75rem', borderRadius: '6px', background: 'rgba(255,255,255,0.03)', marginBottom: '1rem', fontSize: '0.85rem', fontStyle: 'italic', color: 'var(--text-muted)' }}>
+                    «{detailItem.action_item.evidence_quote}»
+                  </div>
+                )}
+                {detailItem.action_item?.close_note && (
+                  <div style={{ marginBottom: '0.75rem', fontSize: '0.85rem' }}>
+                    <strong>Примечание:</strong> {detailItem.action_item.close_note}
+                  </div>
+                )}
+                {/* Events */}
+                {detailItem.events?.length > 0 && (
+                  <div>
+                    <h5 style={{ fontSize: '0.85rem', marginBottom: '0.5rem' }}>История изменений</h5>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.8rem', color: 'var(--text-muted)' }}>
+                      {detailItem.events.map((ev, i) => (
+                        <div key={i}>{ev.event} · {ev.at?.slice(0, 16).replace('T', ' ')}</div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                <div style={{ display: 'flex', gap: '0.5rem', marginTop: '1rem' }}>
+                  {detailItem.action_item?.status === 'proposed' && (
+                    <button className="primary-btn" onClick={() => { handleStatusUpdate(detailItem.action_item.id, 'open', ''); setDetailItem(null); }}>
+                      <CheckCircle2 size={14} /> Подтвердить
+                    </button>
+                  )}
+                  {detailItem.action_item?.status === 'open' && (
+                    <button className="primary-btn" onClick={() => { handleStatusUpdate(detailItem.action_item.id, 'done', ''); setDetailItem(null); }}>
+                      <CheckCircle2 size={14} /> Выполнено
+                    </button>
+                  )}
+                  {(detailItem.action_item?.status === 'proposed' || detailItem.action_item?.status === 'open') && (
+                    <button className="primary-btn" style={{ borderColor: '#6b7280', color: '#6b7280' }}
+                      onClick={() => { handleStatusUpdate(detailItem.action_item.id, 'cancelled', ''); setDetailItem(null); }}>
+                      Отменить
+                    </button>
+                  )}
+                  <button className="primary-btn" style={{ borderColor: '#ef4444', color: '#ef4444' }}
+                    onClick={() => { handleDelete(detailItem.action_item.id); setDetailItem(null); }}>
+                    <Trash2 size={14} /> Удалить
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
     </motion.div>
   );
 };

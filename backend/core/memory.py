@@ -138,16 +138,21 @@ class MeetingMemory:
         if not prior or not prior.items:
             return ""
 
+        actionable = [item for item in prior.items if (item.get("status") or "proposed") != "proposed"]
+        if not actionable:
+            return ""
+
         def sort_key(item: Dict[str, Any]) -> tuple:
-            if item.get("status") == "done":
+            status = item.get("status") or "proposed"
+            if status == "done":
                 rank = 2
-            elif item.get("overdue"):
+            elif status == "open" and item.get("overdue"):
                 rank = 0
             else:
                 rank = 1
             return (rank, item.get("deadline_date") or "9999-12-31")
 
-        rows = sorted(prior.items, key=sort_key)[:max_rows]
+        rows = sorted(actionable, key=sort_key)[:max_rows]
         lines = [
             f"## {EXECUTION_SECTION_TITLE}",
             "| № | Поручение | Ответственный | Срок / статус |",
@@ -184,6 +189,6 @@ class MeetingMemory:
     def _status_text(item: Dict[str, Any]) -> str:
         status = item.get("status") or "proposed"
         label = _STATUS_LABELS.get(status, status)
-        if item.get("overdue"):
+        if status == "open" and item.get("overdue"):
             label = f"просрочено на {item.get('days_overdue', 0)} дн."
         return label

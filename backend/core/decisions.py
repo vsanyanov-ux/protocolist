@@ -154,6 +154,19 @@ def _sentences(text: str, max_len: int = 400) -> List[str]:
     return [p for p in parts if len(p) >= 15][: max(0, 2000)]
 
 
+_NEGATION_RE = re.compile(
+    r"\b(?:не|нет|ни|нельзя|отказа\w*|отказ\w*|отклон\w*|отмен\w*)\b",
+    re.IGNORECASE,
+)
+
+
+def _has_negation_mismatch(query_text: str, sentence: str) -> bool:
+    """Returns True when one text is negated and the other is affirmative."""
+    q_neg = bool(_NEGATION_RE.search(query_text or ""))
+    s_neg = bool(_NEGATION_RE.search(sentence or ""))
+    return q_neg != s_neg
+
+
 def find_evidence(transcription: str, *queries: str) -> Tuple[str, bool]:
     """
     Finds the sentence of the transcript that best supports the given queries.
@@ -172,6 +185,8 @@ def find_evidence(transcription: str, *queries: str) -> Tuple[str, bool]:
 
     best_quote, best_score = "", 0.0
     for sentence in _sentences(transcription):
+        if _has_negation_mismatch(query_text, sentence):
+            continue
         sentence_tokens = stems(sentence)
         if not sentence_tokens:
             continue
@@ -440,6 +455,30 @@ def _is_decision_heading(heading: str) -> bool:
     return "решен" in h or "итог" in h
 
 
+def _ground_action_item(transcription: str, task: str, assignee: str) -> Tuple[str, bool]:
+    """
+    Grounds an action item against the transcript.
+
+    When an assignee is claimed, both the combined evidence check and explicit
+    transcript evidence for that assignee must pass; when no assignee is
+    claimed, task-only matching is used.
+    """
+    assignee_key = normalize_assignee(assignee)
+    if not assignee_key:
+        return find_evidence(transcription, task)
+
+    quote, grounded = find_evidence(transcription, task, assignee)
+    if not grounded:
+        return quote, False
+
+    assignee_tokens = stems(assignee_key)
+    if assignee_tokens:
+        has_assignee = bool(assignee_tokens & stems(quote))
+    else:
+        has_assignee = assignee_key in (quote or "").lower().replace("ё", "е")
+    return quote, has_assignee
+
+
 def _rows_to_action_items(rows: List[List[str]], meeting_date: Optional[str],
                          transcription: str, warnings: List[str]) -> List[ActionItemDraft]:
     if not rows:
@@ -468,7 +507,7 @@ def _rows_to_action_items(rows: List[List[str]], meeting_date: Optional[str],
         if re.fullmatch(r"[-\s—–]*", deadline_raw):
             deadline_raw = ""
 
-        quote, grounded = find_evidence(transcription, task, assignee)
+        quote, grounded = _ground_action_item(transcription, task, assignee)
         items.append(ActionItemDraft(
             task=task,
             assignee=assignee,
@@ -548,6 +587,8 @@ def _decision_sentences(lines: List[str], transcription: str) -> List[DecisionDr
 
 def _is_discussion_heading(heading: str) -> bool:
     h = heading.lower().replace("ё", "е")
+    if "нерешен" in h or "неразрешен" in h:
+        return False
     return any(key in h for key in ("обсужден", "итог", "решен", "ход"))
 
 
@@ -692,7 +733,14 @@ def artifact_from_llm_payload(
         text = _clean_cell(str(raw.get("text") or raw.get("decision") or ""))
         if len(text) < 5:
             continue
-        quote, grounded = find_evidence(transcription, text, str(raw.get("evidence_quote") or ""))
+        quote, grounded = find_evidence(transcription, text)
+        supplied_quote = _clean_cell(str(raw.get("evidence_quote") or ""))
+        if grounded and supplied_quote:
+            normalized_transcript = re.sub(r"\s+", " ", transcription or "")
+            quote_in_transcript = supplied_quote in normalized_transcript
+            _, quote_supports_text = find_evidence(supplied_quote, text)
+            if quote_in_transcript and quote_supports_text:
+                quote = supplied_quote[:600]
         artifact.decisions.append(DecisionDraft(text=text, evidence_quote=quote, grounded=grounded, source="llm"))
 
     for raw in payload.get("action_items") or payload.get("tasks") or []:
@@ -703,7 +751,7 @@ def artifact_from_llm_payload(
             continue
         assignee = _clean_cell(str(raw.get("assignee") or ""))
         deadline_raw = _clean_cell(str(raw.get("deadline") or raw.get("deadline_raw") or ""))
-        quote, grounded = find_evidence(transcription, task, assignee)
+        quote, grounded = _ground_action_item(transcription, task, assignee)
         artifact.action_items.append(ActionItemDraft(
             task=task,
             assignee=assignee,
@@ -724,11 +772,32 @@ def merge_artifacts(primary: StructuredArtifact, fallback: StructuredArtifact) -
     """Merges LLM extraction with the deterministic parser, de-duplicating items."""
     merged = StructuredArtifact(method="hybrid", warnings=list(primary.warnings) + list(fallback.warnings))
 
-    seen_tasks: List[str] = []
+    seen_items: List[Tuple[ActionItemDraft, str]] = []
     for item in list(primary.action_items) + list(fallback.action_items):
-        if any(_is_duplicate(item.task, seen) for seen in seen_tasks):
+        assignee_id = item.assignee_key or normalize_assignee(item.assignee)
+        match = next(
+            (
+                existing
+                for existing, seen_assignee in seen_items
+                if assignee_id == seen_assignee and _is_duplicate(item.task, existing.task)
+            ),
+            None,
+        )
+        if match is not None:
+            if not match.assignee and item.assignee:
+                match.assignee = item.assignee
+            if not match.assignee_key and item.assignee_key:
+                match.assignee_key = item.assignee_key
+            if not match.deadline_raw and item.deadline_raw:
+                match.deadline_raw = item.deadline_raw
+            if not match.deadline_date and item.deadline_date:
+                match.deadline_date = item.deadline_date
+            if not match.evidence_quote and item.evidence_quote:
+                match.evidence_quote = item.evidence_quote
+            if not match.grounded and item.grounded:
+                match.grounded = True
             continue
-        seen_tasks.append(item.task)
+        seen_items.append((item, assignee_id))
         merged.action_items.append(item)
 
     seen_decisions: List[str] = []

@@ -543,21 +543,40 @@ class LocalProvider(BaseAIProvider):
             "meeting_extract_structured_user",
             fallback="ПРОТОКОЛ:\n{{protocol}}\n\nСТЕНОГРАММА:\n{{transcription}}\n\nВерни только JSON.",
         )
-        user_text = (
-            user_prompt.replace("{{protocol}}", protocol[:12000])
-            .replace("{{transcription}}", transcription[:12000])
-        )
 
-        messages = [{"role": "system", "content": system_text}, {"role": "user", "content": user_text}]
-        res = await self._call_ollama(messages, temperature=0.0)
-        text = res.get("text", "") or ""
-        if trace:
-            trace.log_generation(
-                messages, text, self.ollama_model, res.get("latency_ms", 0),
-                res.get("input_tokens", 0), res.get("output_tokens", 0),
-                "Structured Decision Extraction",
+        proto_chunks = self._chunk_text(protocol, max_chars=12000) if protocol else [""]
+        trans_chunks = self._chunk_text(transcription, max_chars=12000) if transcription else [""]
+        total_chunks = max(len(proto_chunks), len(trans_chunks))
+
+        merged_decisions: List[Any] = []
+        merged_items: List[Any] = []
+        any_parsed = False
+
+        for idx in range(total_chunks):
+            p_chunk = proto_chunks[idx] if idx < len(proto_chunks) else ""
+            t_chunk = trans_chunks[idx] if idx < len(trans_chunks) else ""
+            user_text = (
+                user_prompt.replace("{{protocol}}", p_chunk)
+                .replace("{{transcription}}", t_chunk)
             )
-        return extract_json_block(text)
+            messages = [{"role": "system", "content": system_text}, {"role": "user", "content": user_text}]
+            res = await self._call_ollama(messages, temperature=0.0)
+            text = res.get("text", "") or ""
+            if trace:
+                trace.log_generation(
+                    messages, text, self.ollama_model, res.get("latency_ms", 0),
+                    res.get("input_tokens", 0), res.get("output_tokens", 0),
+                    f"Structured Decision Extraction ({idx + 1}/{total_chunks})",
+                )
+            parsed = extract_json_block(text)
+            if isinstance(parsed, dict):
+                any_parsed = True
+                merged_decisions.extend(parsed.get("decisions") or [])
+                merged_items.extend(parsed.get("action_items") or parsed.get("tasks") or [])
+
+        if not any_parsed:
+            return None
+        return {"decisions": merged_decisions, "action_items": merged_items}
 
     async def cleanup(self):
         """Forcefully release GPU resources."""

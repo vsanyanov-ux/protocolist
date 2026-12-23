@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 from loguru import logger
 
 from core.tools import execute_tool_call
-from core.decisions import extract_participants
+from core.decisions import extract_participants, parse_deadline
 from protocol_generator import extract_protocol_metadata
 
 
@@ -20,14 +20,20 @@ from protocol_generator import extract_protocol_metadata
 # ============================================================================
 
 def _iso_date(raw: Optional[str]) -> Optional[str]:
-    """Converts a ГОСТ date requisite (dd.mm.yyyy) to ISO, or returns None."""
+    """Converts a ГОСТ date requisite (dd.mm.yyyy or '5 марта 2026 г.') to ISO, or returns None."""
     if not raw:
         return None
+    text = str(raw).strip()
     for fmt in ("%d.%m.%Y", "%Y-%m-%d", "%d.%m.%y"):
         try:
-            return datetime.strptime(str(raw).strip(), fmt).date().isoformat()
+            return datetime.strptime(text, fmt).date().isoformat()
         except (ValueError, TypeError):
             continue
+    # Support Russian month names with optional 'г.' / 'года' when a 4-digit year is present.
+    import re
+    if re.search(r"\b(19|20)\d{2}\b", text):
+        cleaned = re.sub(r"\s*\b(?:года|г\.?)\s*$", "", text, flags=re.IGNORECASE).strip()
+        return parse_deadline(cleaned)
     return None
 
 class SessionContext(BaseModel):
@@ -293,6 +299,7 @@ class ADKAgentRunner:
                         # Шаг 5.5: Структурирование решений (Tool: extract_decisions)
                         # ----------------------------------------------------
                         update_state("extracting", "Извлечение решений и поручений...")
+                        extraction_succeeded = False
                         try:
                             extract_res = await execute_tool_call(
                                 "extract_decisions",
@@ -309,6 +316,7 @@ class ADKAgentRunner:
                             extract_data = extract_res["data"]
                             state.decisions = extract_data.get("decisions") or []
                             state.action_items = extract_data.get("action_items") or []
+                            extraction_succeeded = True
                             logger.info(
                                 f"[registry] Extracted {len(state.decisions)} decisions and "
                                 f"{len(state.action_items)} action items "
@@ -349,7 +357,7 @@ class ADKAgentRunner:
                 # ----------------------------------------------------
                 # Шаг 6.5: Сохранение в реестр решений (Tool: save_meeting_registry)
                 # ----------------------------------------------------
-                if state.decisions or state.action_items:
+                if extraction_succeeded:
                     update_state("saving_registry", "Сохранение решений и поручений в реестр...")
                     try:
                         save_res = await execute_tool_call(

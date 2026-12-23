@@ -73,7 +73,20 @@ def _remove_table_borders(table) -> None:
         border.set(qn("w:space"), "0")
         border.set(qn("w:color"), "auto")
         borders.append(border)
-    tblPr.append(borders)
+    later_tags = {
+        qn("w:shd"),
+        qn("w:tblLayout"),
+        qn("w:tblCellMar"),
+        qn("w:tblLook"),
+        qn("w:tblCaption"),
+        qn("w:tblDescription"),
+        qn("w:tblPrChange"),
+    }
+    insert_idx = next((i for i, child in enumerate(tblPr) if child.tag in later_tags), None)
+    if insert_idx is not None:
+        tblPr.insert(insert_idx, borders)
+    else:
+        tblPr.append(borders)
 
 
 def _extract_gost_metadata(content: str, metadata: Optional[Dict[str, Any]] = None) -> Dict[str, str]:

@@ -48,6 +48,7 @@ sys.path.insert(0, BASE_DIR)
 from core.decisions import normalize_assignee, parse_deadline, stems  # noqa: E402
 
 DEFAULT_DATASET = os.path.join(BASE_DIR, "tests", "eval", "datasets", "golden_protocols.json")
+DEFAULT_CONFIG = os.path.join(BASE_DIR, "tests", "eval", "eval_config.yaml")
 
 WEIGHTS = {
     "action_items_recall": 0.30,
@@ -163,8 +164,7 @@ def _deadline_matches(expected_raw: str, predicted: Dict[str, Any], meeting_date
     from datetime import date as _date
 
     expected_has_year = bool(_re.search(r"\b(19|20)\d{2}\b", expected_raw or ""))
-    predicted_has_year = bool(_re.search(r"\b(19|20)\d{2}\b", predicted_raw))
-    if expected_has_year and predicted_has_year:
+    if expected_has_year:
         return False
     try:
         expected_date = _date.fromisoformat(expected_iso)
@@ -247,22 +247,74 @@ def evaluate_case(case: Dict[str, Any], prediction: Optional[Dict[str, Any]]) ->
 # Dataset-level evaluation
 # ============================================================================
 
+def load_eval_limits(config_path: str = DEFAULT_CONFIG) -> Dict[str, float]:
+    """Loads quality-gate metric limits from eval_config.yaml."""
+    defaults = {
+        "min_pass_rate": 85.0,
+        "hallucination_tolerance_max": 0.0,
+        "min_action_item_precision": 0.90,
+    }
+    if not config_path or not os.path.exists(config_path):
+        return defaults
+    try:
+        import yaml  # type: ignore
+
+        with open(config_path, "r", encoding="utf-8") as handle:
+            cfg = yaml.safe_load(handle) or {}
+    except ImportError:
+        cfg = {}
+    qf = cfg.get("quality_flywheel") or {}
+    thresholds = cfg.get("thresholds") or {}
+    return {
+        "min_pass_rate": float(qf.get("min_pass_rate", defaults["min_pass_rate"])),
+        "hallucination_tolerance_max": float(
+            thresholds.get("hallucination_tolerance_max", defaults["hallucination_tolerance_max"])
+        ),
+        "min_action_item_precision": float(
+            thresholds.get("min_action_item_precision", defaults["min_action_item_precision"])
+        ),
+    }
+
+
 def evaluate(
     dataset: Dict[str, Any],
     predictions: Dict[str, Dict[str, Any]],
-    threshold: float = 85.0,
+    threshold: Optional[float] = None,
+    config_path: str = DEFAULT_CONFIG,
 ) -> Dict[str, Any]:
     cases = dataset.get("cases") or []
     results = [evaluate_case(case, predictions.get(case.get("id"))) for case in cases]
+    limits = load_eval_limits(config_path)
+    effective_threshold = limits["min_pass_rate"] if threshold is None else float(threshold)
 
     totals = {name: 0.0 for name in WEIGHTS}
     for result in results:
         for name in WEIGHTS:
             totals[name] += result["scores"][name]
-    averages = {name: round(value / len(results), 1) for name, value in totals.items()} if results else {}
+    raw_averages = {name: (value / len(results)) for name, value in totals.items()} if results else {}
+    averages = {name: round(value, 1) for name, value in raw_averages.items()}
 
     overall = round(sum(averages[name] * weight for name, weight in WEIGHTS.items()), 1) if averages else 0.0
     missing = [result["id"] for result in results if not result["has_prediction"]]
+
+    failed_limits: List[str] = []
+    if raw_averages:
+        if overall < effective_threshold:
+            failed_limits.append(f"overall {overall:.1f}% < {effective_threshold:.1f}%")
+        min_precision_pct = limits["min_action_item_precision"] * 100.0
+        actual_precision = raw_averages.get("action_items_precision", 0.0)
+        if actual_precision < min_precision_pct:
+            failed_limits.append(
+                f"action_items_precision {actual_precision:.1f}% < {min_precision_pct:.1f}%"
+            )
+        min_hallucination_free_pct = (1.0 - limits["hallucination_tolerance_max"]) * 100.0
+        actual_hallucination_free = raw_averages.get("hallucination_free", 0.0)
+        if actual_hallucination_free < min_hallucination_free_pct:
+            failed_limits.append(
+                f"hallucination_free {actual_hallucination_free:.1f}% < {min_hallucination_free_pct:.1f}%"
+            )
+    else:
+        failed_limits.append("no cases evaluated")
 
     return {
         "dataset": dataset.get("name", ""),
@@ -271,8 +323,10 @@ def evaluate(
         "missing_predictions": missing,
         "averages": averages,
         "overall": overall,
-        "threshold": threshold,
-        "passed": bool(averages) and not missing and overall >= threshold,
+        "threshold": effective_threshold,
+        "limits": limits,
+        "failed_limits": failed_limits,
+        "passed": bool(averages) and not missing and not failed_limits,
         "results": results,
     }
 
@@ -324,6 +378,8 @@ def print_report(report: Dict[str, Any]) -> None:
     print(f"  🏆 Итоговый взвешенный скор: {report['overall']}% (порог ≥ {report['threshold']}%)")
     if report["missing_predictions"]:
         print(f"⚠️  Нет predictions для кейсов: {', '.join(report['missing_predictions'])}")
+    if report.get("failed_limits"):
+        print(f"⛔ Нарушенные лимиты: {', '.join(report['failed_limits'])}")
     print("=" * 78)
     print("✅ QUALITY GATE PASSED" if report["passed"] else "❌ QUALITY GATE FAILED")
     print("=" * 78 + "\n")
@@ -424,7 +480,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Качественная оценка реальных выходов «Протоколиста»")
     parser.add_argument("--dataset", default=DEFAULT_DATASET, help="Путь к golden-датасету")
     parser.add_argument("--predictions", help="JSON с выходами пайплайна (см. evals/make_predictions.py)")
-    parser.add_argument("--threshold", type=float, default=85.0, help="Порог итогового скора, %")
+    parser.add_argument("--threshold", type=float, default=None, help="Порог итогового скора, %")
     parser.add_argument("--self-test", action="store_true", help="Проверить корректность самого раннера (CI)")
     parser.add_argument("--json-out", help="Сохранить отчёт в JSON")
     args = parser.parse_args(argv)
