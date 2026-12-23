@@ -138,6 +138,7 @@ class TestExecutionSection:
         )
         store.save_artifact("m1", artifact, title="Бюджет Q4", meeting_date="2026-03-05",
                             topic="серверы", participants="Петров")
+        store.confirm_items([item["id"] for item in store.list_action_items(meeting_id="m1")])
         prior = memory.build_prior_context(transcription="бюджет серверы", context="Петров")
         section = memory.build_execution_section(prior, max_rows=5)
         data_rows = [line for line in section.splitlines() if line.startswith("|")][2:]
@@ -150,6 +151,7 @@ class TestExecutionSection:
         )
         store.save_artifact("m1", artifact, title="Бюджет Q4", meeting_date="2026-03-05",
                             participants="Петров")
+        store.confirm_items([item["id"] for item in store.list_action_items(meeting_id="m1")])
         prior = memory.build_prior_context(transcription="бюджет", context="Петров")
         section = memory.build_execution_section(prior)
         assert "Согласовать / бюджет на квартал" in section

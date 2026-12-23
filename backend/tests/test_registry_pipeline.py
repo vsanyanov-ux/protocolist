@@ -256,6 +256,7 @@ class TestToolLayer:
             session_id="s1",
         ))["data"]
         assert saved["action_items"] == 2
+        registry.confirm_items([item["id"] for item in registry.list_action_items(meeting_id="m1")])
 
         prior = asyncio.run(execute_tool_call(
             "retrieve_prior_context",
