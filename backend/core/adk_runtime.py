@@ -36,6 +36,41 @@ def _iso_date(raw: Optional[str]) -> Optional[str]:
         return parse_deadline(cleaned)
     return None
 
+def _numeric_scores(scores: Dict[str, Any]) -> List[float]:
+    """Extracts numeric (non-bool) score values from an audit scores dict."""
+    if not isinstance(scores, dict):
+        return []
+    return [
+        float(v)
+        for v in scores.values()
+        if isinstance(v, (int, float)) and not isinstance(v, bool)
+    ]
+
+
+def _needs_protocol_revision(scores: Dict[str, Any], min_score: float = 4.0) -> bool:
+    """Returns True if any numeric audit score is strictly below min_score."""
+    values = _numeric_scores(scores)
+    return bool(values) and any(v < min_score for v in values)
+
+
+def _build_revision_context(
+    base_context: Optional[str],
+    verification_report: Optional[str],
+    scores: Dict[str, Any],
+) -> str:
+    """Builds a targeted revision prompt block from the auditor's feedback."""
+    scores_str = ", ".join(f"{k}: {v}" for k, v in scores.items()) if scores else "не указаны"
+    report_text = (verification_report or "").strip() or "Обнаружены неточности."
+    feedback_block = (
+        "ЗАМЕЧАНИЯ АУДИТОРА К ПРЕДЫДУЩЕЙ ВЕРСИИ ПРОТОКОЛА (необходимо исправить):\n"
+        f"Оценки аудита: {scores_str}\n"
+        f"Отчёт аудита:\n{report_text}\n\n"
+        "Требование: сформируй исправленный протокол строго по стенограмме, "
+        "устрани все отмеченные галлюцинации, пропущенные факты и неточности в сроках/ответственных."
+    )
+    return f"{base_context}\n\n{feedback_block}" if base_context else feedback_block
+
+
 class SessionContext(BaseModel):
     """Сессионная память: контекст диалога и метаданные обращения."""
     session_id: str = Field(..., description="Идентификатор сессии пользователя")
@@ -68,6 +103,7 @@ class MeetingState(BaseModel):
     # Результаты аудита качества
     verification_report: Optional[str] = None
     scores: Dict[str, Any] = Field(default_factory=dict)
+    protocol_revisions: int = 0
     
     # Approval Gate & Dispatch
     recipient_email: Optional[str] = None
@@ -250,43 +286,95 @@ class ADKAgentRunner:
                             logger.warning(f"[memory] Retrieval failed, continuing without prior context: {mem_exc}")
 
                         # ----------------------------------------------------
-                        # Шаг 4: Генерация протокола (Tool: generate_protocol)
+                        # Шаг 4–5: Генерация и аудит протокола с циклом самокоррекции
                         # ----------------------------------------------------
-                        update_state("generating", "Формирование протокола совещания...")
-                        proto_res = await execute_tool_call(
-                            "generate_protocol",
-                            {
-                                "transcription": current_transcript,
-                                "context": generation_context,
-                                "file_id": file_id
-                            },
-                            session_id=session.session_id,
-                            state=state,
-                            ai_provider=self.ai_provider,
-                            status_updater=lambda s, m: update_state(s, m),
-                            trace=trace
-                        )
-                        state.protocol_markdown = proto_res["data"].get("text", "")
+                        max_retries = max(0, int(os.getenv("VERIFY_MAX_RETRIES", "1")))
+                        min_score = float(os.getenv("VERIFY_MIN_SCORE", "4"))
 
-                        # ----------------------------------------------------
-                        # Шаг 5: Аудит протокола (Tool: verify_protocol)
-                        # ----------------------------------------------------
-                        update_state("verifying", "Аудит протокола и проверка галлюцинаций...")
-                        audit_res = await execute_tool_call(
-                            "verify_protocol",
-                            {
-                                "transcription": current_transcript,
-                                "protocol": state.protocol_markdown or "",
-                                "context": context
-                            },
-                            session_id=session.session_id,
-                            state=state,
-                            ai_provider=self.ai_provider,
-                            trace=trace
-                        )
-                        audit_data = audit_res["data"]
-                        state.verification_report = audit_data.get("verification_report", "")
-                        state.scores = audit_data.get("scores", {})
+                        best_protocol = ""
+                        best_report = ""
+                        best_scores: Dict[str, Any] = {}
+                        best_min = float("-inf")
+                        current_gen_context = generation_context
+
+                        for attempt in range(max_retries + 1):
+                            if attempt == 0:
+                                update_state("generating", "Формирование протокола совещания...")
+                            else:
+                                update_state(
+                                    "generating",
+                                    f"Доработка протокола по результатам аудита (попытка {attempt}/{max_retries})...",
+                                )
+
+                            try:
+                                proto_res = await execute_tool_call(
+                                    "generate_protocol",
+                                    {
+                                        "transcription": current_transcript,
+                                        "context": current_gen_context,
+                                        "file_id": file_id,
+                                    },
+                                    session_id=session.session_id,
+                                    state=state,
+                                    ai_provider=self.ai_provider,
+                                    status_updater=lambda s, m: update_state(s, m),
+                                    trace=trace,
+                                )
+                                candidate_protocol = proto_res["data"].get("text", "")
+
+                                update_state("verifying", "Аудит протокола и проверка галлюцинаций...")
+                                audit_res = await execute_tool_call(
+                                    "verify_protocol",
+                                    {
+                                        "transcription": current_transcript,
+                                        "protocol": candidate_protocol,
+                                        "context": context,
+                                    },
+                                    session_id=session.session_id,
+                                    state=state,
+                                    ai_provider=self.ai_provider,
+                                    trace=trace,
+                                )
+                            except Exception as attempt_exc:
+                                if attempt == 0:
+                                    raise
+                                logger.warning(
+                                    f"[verify-loop] Retry attempt {attempt}/{max_retries} failed, "
+                                    f"keeping retained candidate: {attempt_exc}"
+                                )
+                                break
+
+                            audit_data = audit_res["data"]
+                            candidate_report = audit_data.get("verification_report") or ""
+                            candidate_scores = audit_data.get("scores", {}) or {}
+
+                            numeric = _numeric_scores(candidate_scores)
+                            candidate_min = min(numeric) if numeric else float("-inf")
+                            if attempt == 0 or candidate_min >= best_min:
+                                best_protocol = candidate_protocol
+                                best_report = candidate_report
+                                best_scores = candidate_scores
+                                best_min = candidate_min
+
+                            state.protocol_revisions = attempt
+
+                            if not _needs_protocol_revision(candidate_scores, min_score=min_score):
+                                break
+
+                            if attempt < max_retries:
+                                logger.info(
+                                    f"[verify-loop] Scores {candidate_scores} below {min_score}, "
+                                    f"retrying generation ({attempt + 1}/{max_retries})"
+                                )
+                                current_gen_context = _build_revision_context(
+                                    generation_context,
+                                    candidate_report,
+                                    candidate_scores,
+                                )
+
+                        state.protocol_markdown = best_protocol
+                        state.verification_report = best_report
+                        state.scores = best_scores
 
                         # ----------------------------------------------------
                         # Шаг 5.4: Метаданные совещания (дата/тема/участники)
